@@ -1,0 +1,7 @@
+/target
+*.pdb
+*.exe
+*.bmp
+*.log
+.env
+.vs/

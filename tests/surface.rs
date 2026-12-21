@@ -54,3 +54,38 @@ fn redraw_and_resize() {
     ui.present(&mut frame);
     assert_eq!(frame.dirty, [[0, 0, 512, 256]]);
 }
+
+#[test]
+fn recycled_bands_match_a_fresh_surface() {
+    let markup = |left| {
+        format!(
+            "<style>body{{margin:0}}section{{width:620px;height:370px;overflow:hidden;border-radius:22px;opacity:.8}}div{{background:#c82876;width:270px;height:355px;margin-left:{left}px}}</style><section><div></div></section>"
+        )
+    };
+    let mut surface = Surface::new(&markup(0), 640, 384);
+    surface.draw();
+    let id = surface.dom().q("div").unwrap();
+    for (i, (width, height, left)) in [
+        (640, 384, 145),
+        (523, 269, 418),
+        (823, 510, 20),
+        (640, 384, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        surface.resize(width, height);
+        surface
+            .dom()
+            .set_style(id, "margin-left", &format!("{left}px"));
+        surface.advance(Duration::from_millis(16 * (i + 1) as u64));
+        surface.draw();
+        let mut clean = Surface::new(&markup(left), width, height);
+        clean.draw();
+        assert!(clean.pixels().iter().any(|&v| v != 0));
+        assert!(
+            surface.pixels() == clean.pixels(),
+            "mismatch at {width}x{height}, left={left}"
+        );
+    }
+}

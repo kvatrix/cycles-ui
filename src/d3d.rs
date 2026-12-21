@@ -143,7 +143,8 @@ impl Image {
         }
     }
 
-    /// `slot` as an image of at least this size and exactly this format.
+    /// Reuse oversized filter targets. The source copy must also be suitable
+    /// for a full MSAA resolve, which requires matching resource dimensions.
     fn ensure<'a>(
         slot: &'a mut Option<Image>,
         device: &ID3D11Device,
@@ -151,9 +152,10 @@ impl Image {
         format: DXGI_FORMAT,
         target: bool,
     ) -> Result<&'a Image> {
-        let fits = slot
-            .as_ref()
-            .is_some_and(|i| i.size.0 >= size.0 && i.size.1 >= size.1 && i.format == format);
+        let fits = slot.as_ref().is_some_and(|i| {
+            i.format == format
+                && (i.size == size || (target && i.size.0 >= size.0 && i.size.1 >= size.1))
+        });
         if !fits {
             // Room to grow: an opening window changes its size every frame.
             let size = if target {
@@ -831,6 +833,22 @@ mod tests {
         assert!(render((120, 100), (-10, -10)) == there);
     }
 
+    #[test]
+    fn resolve_source_tracks_shrinking_window() {
+        let (device, _context) = warp();
+        let mut source = None;
+        for size in [(640, 480), (320, 240), (192, 300)] {
+            let image = Image::ensure(
+                &mut source,
+                &device,
+                size,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                false,
+            )
+            .unwrap();
+            assert_eq!(image.size, size);
+        }
+    }
     /// The glass is the region's Gaussian blur, the menu's pixels are blended
     /// premultiplied, and the context is left as found.
     #[test]

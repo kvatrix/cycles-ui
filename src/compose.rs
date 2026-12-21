@@ -44,14 +44,29 @@ fn raster_at<'a>(
 ) -> Vec<u8> {
     let mut renderer = VelloCpuImageRenderer::new(width, height);
     let mut buf = Vec::with_capacity((width * height * 4) as usize);
-    let by = Affine::translate((-x, -y));
-    let area = Rect::new(0.0, 0.0, width as f64, height as f64);
+    paint_area(
+        &mut renderer,
+        commands,
+        Rect::new(x, y, x + width as f64, y + height as f64),
+        &mut buf,
+    );
+    buf
+}
+
+fn paint_area<'a>(
+    renderer: &mut VelloCpuImageRenderer,
+    commands: impl Iterator<Item = &'a RenderCommand>,
+    bounds: Rect,
+    buf: &mut Vec<u8>,
+) {
+    let by = Affine::translate((-bounds.x0, -bounds.y0));
+    let area = Rect::new(0.0, 0.0, bounds.width(), bounds.height());
     let one = |painter: &mut _, c: &RenderCommand| match cut(c, by, area) {
         Some(c) => draw(painter, &RenderCommand::Fill(c), by),
         None => draw(painter, c, by),
     };
-    renderer.render_to_vec(|painter| commands.for_each(|c| one(painter, c)), &mut buf);
-    buf
+    buf.clear();
+    renderer.render_to_vec(|painter| commands.for_each(|c| one(painter, c)), buf);
 }
 
 /// A picture fill with only the part of the picture `area` shows: the renderer
@@ -498,19 +513,52 @@ impl Marked {
 
     /// What `area` shows so far; open layers are closed.
     fn raster(&self, area: Rect) -> Vec<u8> {
-        let depth = self.touching(area).fold(0i32, |d, (c, _)| match c {
-            c if is_push(c) => d + 1,
-            RenderCommand::PopLayer => d - 1,
-            _ => d,
-        });
-        let closing = std::iter::repeat_n(&RenderCommand::PopLayer, depth.max(0) as usize);
-        raster_at(
+        self.raster_into(area, &mut None, Vec::new())
+    }
+
+    fn raster_into(
+        &self,
+        area: Rect,
+        previous: &mut Option<VelloCpuImageRenderer>,
+        mut pixels: Vec<u8>,
+    ) -> Vec<u8> {
+        let w = area.width() as u32;
+        let h = area.height() as u32;
+        // Take ownership until successful completion: don't reuse a painter
+        // with an unbalanced layer stack if a worker unwinds mid-command.
+        let mut renderer = if let Some(mut r) = previous.take() {
+            r.resize(w, h);
+            r
+        } else {
+            VelloCpuImageRenderer::with_image_cache_config(
+                w,
+                h,
+                anyrender_vello_cpu::ImageCacheConfig {
+                    max_bytes: 2 * 1024 * 1024,
+                    max_age: 8,
+                    ..Default::default()
+                },
+            )
+        };
+        // All completed layers have matching push/pop bounds. Only currently
+        // open clips intersecting this region need a synthetic closing command.
+        let depth = self
+            .open
+            .iter()
+            .skip(1)
+            .filter(|&&b| touches(b, area))
+            .count();
+        let closing = std::iter::repeat_n(&RenderCommand::PopLayer, depth);
+        paint_area(
+            &mut renderer,
             self.touching(area).map(|(c, _)| c).chain(closing),
-            area.width() as u32,
-            area.height() as u32,
-            area.x0,
-            area.y0,
-        )
+            area,
+            &mut pixels,
+        );
+        if w as u64 * h as u64 <= 512 * 1024 {
+            *previous = Some(renderer);
+        }
+        pixels
     }
 }
 
@@ -538,13 +586,19 @@ fn touches(a: Rect, b: Rect) -> bool {
 
 // ---- raster threads ----
 
-type Job = (Arc<Marked>, Rect, std::sync::mpsc::Sender<(Rect, Vec<u8>)>);
+type Job = (
+    Arc<Marked>,
+    Rect,
+    Vec<u8>,
+    std::sync::mpsc::Sender<(Rect, Vec<u8>)>,
+);
 
 /// A few threads that live as long as the compositor: a full redraw is split
 /// into bands.
 pub(crate) const RASTER: &str = "cycles-ui raster";
 
 struct Pool {
+    spare: Vec<Vec<u8>>,
     jobs: Option<std::sync::mpsc::Sender<Job>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -560,16 +614,17 @@ impl Pool {
                 std::thread::Builder::new()
                     .name(RASTER.into())
                     .spawn(move || {
+                        let mut renderer = None;
                         loop {
                             let job = queue.lock().ok().and_then(|q| q.recv().ok());
-                            let Some((scene, area, done)) = job else {
+                            let Some((scene, area, buffer, done)) = job else {
                                 break;
                             };
                             // A panic costs this area, not the thread: the others
                             // would wait for it (`live` keeps its text).
                             let drawn =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    scene.raster(area)
+                                    scene.raster_into(area, &mut renderer, buffer)
                                 }));
                             let pixels = drawn.unwrap_or_else(|_| {
                                 vec![0; (area.width() * area.height()) as usize * 4]
@@ -582,31 +637,45 @@ impl Pool {
             })
             .collect();
         Pool {
+            spare: Vec::new(),
             jobs: Some(jobs),
             threads,
         }
     }
 
-    fn raster(&self, scene: &Arc<Marked>, areas: Vec<Rect>) -> Vec<(Rect, Vec<u8>)> {
-        let here = |areas: Vec<Rect>| areas.into_iter().map(|a| (a, scene.raster(a))).collect();
+    fn recycle(&mut self, buf: Vec<u8>) {
+        if self.spare.len() < 8 && buf.capacity() <= 1024 * 1024 {
+            self.spare.push(buf);
+        }
+    }
+    fn raster(&mut self, scene: &Arc<Marked>, areas: Vec<Rect>) -> Vec<(Rect, Vec<u8>)> {
         if areas.len() < 2 || self.threads.is_empty() {
-            return here(areas);
+            return areas
+                .into_iter()
+                .map(|a| {
+                    (
+                        a,
+                        scene.raster_into(a, &mut None, self.spare.pop().unwrap_or_default()),
+                    )
+                })
+                .collect();
         }
         let (done, results) = std::sync::mpsc::channel();
         let count = areas.len();
         for area in areas {
-            let _ = self
-                .jobs
-                .as_ref()
-                .unwrap()
-                .send((scene.clone(), area, done.clone()));
+            let _ = self.jobs.as_ref().unwrap().send((
+                scene.clone(),
+                area,
+                self.spare.pop().unwrap_or_default(),
+                done.clone(),
+            ));
         }
         drop(done);
         results.iter().take(count).collect()
     }
 
     /// One area, however large, as one picture.
-    fn whole(&self, scene: &Arc<Marked>, area: Rect) -> Vec<u8> {
+    fn whole(&mut self, scene: &Arc<Marked>, area: Rect) -> Vec<u8> {
         const ROWS: f64 = 128.0;
         if area.width() * area.height() < 65536.0 {
             return scene.raster(area);
@@ -620,6 +689,7 @@ impl Pool {
         for (band, pixels) in self.raster(scene, bands.collect()) {
             let at = (band.y0 - area.y0) as usize * row;
             out[at..at + pixels.len()].copy_from_slice(&pixels);
+            self.recycle(pixels);
         }
         out
     }
@@ -1456,6 +1526,7 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
                 let at = ((y + row) * width as usize + x) * 4;
                 cache.pixels[at..at + w].copy_from_slice(line);
             }
+            pool.recycle(pixels);
         }
     }
     if timing {

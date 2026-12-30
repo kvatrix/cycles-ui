@@ -589,23 +589,27 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // rectangle passed to descendants to the visible (clipped) region so that content
         // scrolled out of view is culled rather than drawn and clipped away. The box used
         // here matches the clip applied to the content below.
-        let child_clip_rect = if should_clip {
+        let (content_clip, child_clip_rect) = if should_clip {
             let clip_box = if is_text_input {
                 cx.frame.text_input_clip_shape()
             } else {
                 overflow_clip_shape(&cx.frame, clipped_axes)
             };
-            clip_rect.intersect(screen_transform.transform_rect_bbox(clip_box.bounding_box()))
+            let visible = clip_rect.intersect(screen_transform.transform_rect_bbox(clip_box.bounding_box()));
+            (clip_box, visible)
         } else {
-            clip_rect
+            (Rect::ZERO.into(), clip_rect)
         };
 
         // Compute clip-path (if any) and wrap all rendering in a clip layer
         let clip_path_shape = cx.clip_path_shape();
         let has_clip_path = clip_path_shape.is_some();
-        let default_clip = cx.frame.border_box_path();
-        let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
-        clip_path_for_layer.apply_affine(Affine::scale(self.scale));
+        // A disabled layer never reads its shape. Most controls have no
+        // clip-path, so leave the path empty instead of tessellating a box.
+        let mut clip_path_for_layer = clip_path_shape.unwrap_or_default();
+        if has_clip_path {
+            clip_path_for_layer.apply_affine(Affine::scale(self.scale));
+        }
 
         // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
         // the element's rendering (including outlines and shadows), so it is the outermost layer.
@@ -668,19 +672,25 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // Save it so that the mask can be drawn untransformed by scroll offsets.
                 let unscrolled_transform = cx.transform;
 
-                let mut border_box = cx.frame.border_box_path().bounding_box();
+                // Only effects need this path. Use the same rounded geometry
+                // for both bounds and the backdrop, before expanding for ink.
+                let effect_layer = has_opacity || !effects.filter.0.is_empty();
+                let needs_border = effect_layer || !effects.backdrop_filter.0.is_empty();
+                let border_path = needs_border.then(|| cx.frame.border_box_path()).unwrap_or_default();
+                let bounds = if needs_border { border_path.bounding_box() } else { Rect::ZERO };
+                let mut border_box = bounds;
                 // cycles-ui patch: the layer holds what is painted outside the box too
                 // (an aimed wheel petal is filtered by `button:hover`; its caption and
                 // glow are beyond it), where nothing clips the content.
-                if !should_clip && (has_opacity || !effects.filter.0.is_empty()) {
+                if !should_clip && effect_layer {
                     let reach = descendant_shadow_reach(self.dom, node) * self.scale;
                     if reach > 0.0 || !border_box.contains_rect(overflow) {
                         border_box = border_box.union(overflow.inflate(reach, reach));
                     }
                 }
-                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
+                let filter = convert_filters(&effects.filter.0, border_box, self.scale).map(Arc::new);
                 let backdrop_filter =
-                    convert_filters(&effects.backdrop_filter.0, cx.frame.border_box_path().bounding_box())
+                    convert_filters(&effects.backdrop_filter.0, bounds, self.scale)
                         .map(Arc::new);
 
                 // Adjust effect layer clip by filter expansion area
@@ -699,7 +709,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let mut effect_layer_clip = border_box;
                 // cycles-ui patch: the outline is painted inside this layer (see below),
                 // so the layer reaches as far as an outward outline does.
-                let outline_reach = cx.outline_reach();
+                let outline_reach = if effect_layer { cx.outline_reach() } else { 0.0 };
                 effect_layer_clip = effect_layer_clip.inflate(outline_reach, outline_reach);
                 effect_layer_clip.x0 += filter_expansion_area.x0;
                 effect_layer_clip.y0 += filter_expansion_area.y0;
@@ -715,7 +725,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     BlendMode::default(),
                     opacity,
                     cx.transform,
-                    &cx.frame.border_box_path(),
+                    &border_path,
                     None,
                     backdrop_filter,
                     |_| {},
@@ -743,13 +753,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         }
                         cx.stroke_devtools(scene);
 
-                        // TODO: allow layers with opacity to be unclipped (overflow: visible)
-                        let clip = if is_text_input {
-                            &cx.frame.text_input_clip_shape()
-                        } else {
-                            &overflow_clip_shape(&cx.frame, clipped_axes)
-                        };
-
                         // Clip layer if box requires clipping. Opacity set to 1.0
                         self.layer_manager.maybe_with_layer(
                             scene,
@@ -757,7 +760,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             BlendMode::default(),
                             1.0, // opacity
                             cx.transform,
-                            clip,
+                            &content_clip,
                             None,
                             None,
                             |scene| {

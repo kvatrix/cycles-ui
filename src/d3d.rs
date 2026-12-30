@@ -1,79 +1,22 @@
-//! D3D11 presentation: blur the host frame under `backdrop-filter` regions,
-//! then composite the UI's premultiplied pixels over the target.
+//! Composite a premultiplied surface over a D3D11 render target, including
+//! rounded backdrop filters. Restore context bindings after each draw.
 
 use std::ffi::c_void;
 
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+    D3D_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Error, Interface, PCSTR, Result, s};
+use windows::core::{Error, Interface, Result};
 
-use crate::Shown;
 use crate::compose::Backdrop;
+use crate::live::Shown;
 
-const SHADER: &str = r#"
-cbuffer C : register(b0) {
-    float4 area;    // region on the target: x, y, w, h
-    float4 scaled;  // blurred region's size, then one step of the blur
-    float4 look;    // sigma in scaled pixels, corner radius, opacity, reduction
-};
-Texture2D image : register(t0);
-SamplerState linear_clamp : register(s0);
-
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
-}
-
-// Menu pixels, one to one, moved by whole pixels; nothing comes from outside the image.
-float4 ps_menu(float4 p : SV_Position) : SV_Target { return image.Load(int3(floor(p.xy - area.xy), 0)); }
-
-// The region of the host frame, averaged down.
-float4 ps_shrink(float4 p : SV_Position) : SV_Target {
-    float2 size; image.GetDimensions(size.x, size.y);
-    float n = look.w;
-    float2 corner = area.xy + (p.xy - 0.5) * n;
-    float3 sum = 0;
-    [loop] for (float y = 1; y < n + 1; y += 2)
-        [loop] for (float x = 1; x < n + 1; x += 2) {
-            float2 at = n < 2 ? corner + 0.5 : corner + float2(x, y);
-            at = clamp(at, area.xy + 0.5, area.xy + area.zw - 0.5);
-            sum += image.SampleLevel(linear_clamp, at / size, 0).rgb;
-        }
-    float taps = max(1, ceil(n / 2));
-    return float4(sum / (taps * taps), 1);
-}
-
-// One direction of the Gaussian, mirrored at the region's edges.
-float4 ps_blur(float4 p : SV_Position) : SV_Target {
-    float2 size; image.GetDimensions(size.x, size.y);
-    int reach = (int)ceil(look.x * 3);
-    float3 sum = 0; float total = 0;
-    [loop] for (int i = -reach; i <= reach; ++i) {
-        float w = exp(-0.5 * i * i / (look.x * look.x));
-        float2 at = p.xy + scaled.zw * i;
-        at = scaled.xy - abs(scaled.xy - abs(at));
-        at = clamp(at, 0.5, scaled.xy - 0.5);
-        sum += image.SampleLevel(linear_clamp, at / size, 0).rgb * w;
-        total += w;
-    }
-    return float4(sum / total, 1);
-}
-
-// The blurred region inside its rounded corners.
-float4 ps_glass(float4 p : SV_Position) : SV_Target {
-    float2 size; image.GetDimensions(size.x, size.y);
-    float2 at = clamp((p.xy - area.xy) * scaled.xy / area.zw, 0.5, scaled.xy - 0.5);
-    float3 rgb = image.SampleLevel(linear_clamp, at / size, 0).rgb;
-    float2 middle = area.zw * 0.5;
-    float r = min(look.y, min(middle.x, middle.y));
-    float2 q = abs(p.xy - area.xy - middle) - middle + r;
-    float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - r;
-    return float4(rgb, saturate(0.5 - d) * look.z);
-}
-"#;
+mod upload;
+mod world;
+pub use upload::{rgba_upload_texture, software_adapter};
+pub use world::WorldVertex;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -150,8 +93,9 @@ impl Image {
         device: &ID3D11Device,
         size: (u32, u32),
         format: DXGI_FORMAT,
-        target: bool,
+        filter: Option<&ID3D11DeviceContext>,
     ) -> Result<&'a Image> {
+        let target = filter.is_some();
         let fits = slot.as_ref().is_some_and(|i| {
             i.format == format
                 && (i.size == size || (target && i.size.0 >= size.0 && i.size.1 >= size.1))
@@ -163,7 +107,13 @@ impl Image {
             } else {
                 size
             };
-            *slot = Some(Image::new(device, size, format, target)?);
+            let image = Image::new(device, size, format, target)?;
+            // A linear sample on the last texel can include a zero-weight
+            // neighbour. Undefined float padding may contain NaNs even on WARP.
+            if let (Some(ctx), Some(view)) = (filter, &image.target) {
+                unsafe { ctx.ClearRenderTargetView(view, &[0.; 4]) };
+            }
+            *slot = Some(image);
         }
         Ok(slot.as_ref().unwrap())
     }
@@ -185,59 +135,39 @@ pub struct Renderer {
     straight: ID3D11BlendState,
     premultiplied: ID3D11BlendState,
     pixels: Option<Image>,
+    upload: upload::Upload,
+    ink: [u32; 4],
     scene: Option<Image>,
     passes: [Option<Image>; 2],
-}
-
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    let mut code = None;
-    let mut errors = None;
-    let compiled = unsafe {
-        D3DCompile(
-            SHADER.as_ptr() as *const c_void,
-            SHADER.len(),
-            None,
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        let text = errors
-            .map(|b: ID3DBlob| String::from_utf8_lossy(bytes(&b)).into_owned())
-            .unwrap_or_default();
-        return Err(Error::new(e.code(), text));
-    }
-    made(code)
-}
-
-fn bytes(blob: &ID3DBlob) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-    }
+    world: Option<world::Pipeline>,
 }
 
 impl Renderer {
+    /// A replacement device needs its own textures even at the same resolution.
+    pub fn for_context<'a>(
+        slot: &'a mut Option<Self>,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> Result<&'a mut Self> {
+        if slot.as_ref().is_none_or(|r| {
+            r.device.as_raw() != device.as_raw() || r.context.as_raw() != context.as_raw()
+        }) {
+            *slot = Some(Self::new(device, context)?);
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
         unsafe {
             let mut vs = None;
             device.CreateVertexShader(
-                bytes(&compile(s!("vs"), s!("vs_5_0"))?),
+                include_bytes!(concat!(env!("OUT_DIR"), "/vs.cso")),
                 None,
                 Some(&mut vs),
             )?;
-            let pixel = |entry| -> Result<ID3D11PixelShader> {
+            let pixel = |code: &[u8]| -> Result<ID3D11PixelShader> {
                 let mut ps = None;
-                device.CreatePixelShader(
-                    bytes(&compile(entry, s!("ps_5_0"))?),
-                    None,
-                    Some(&mut ps),
-                )?;
+                device.CreatePixelShader(code, None, Some(&mut ps))?;
                 made(ps)
             };
             let desc = D3D11_BUFFER_DESC {
@@ -291,10 +221,10 @@ impl Renderer {
                 device: device.clone(),
                 context: context.clone(),
                 vs: made(vs)?,
-                menu: pixel(s!("ps_menu"))?,
-                shrink: pixel(s!("ps_shrink"))?,
-                blur: pixel(s!("ps_blur"))?,
-                glass: pixel(s!("ps_glass"))?,
+                menu: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ps_menu.cso")))?,
+                shrink: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ps_shrink.cso")))?,
+                blur: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ps_blur.cso")))?,
+                glass: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.cso")))?,
                 constants: made(constants)?,
                 sampler: made(sampler)?,
                 raster: made(raster)?,
@@ -303,8 +233,11 @@ impl Renderer {
                 straight: blend(true, D3D11_BLEND_SRC_ALPHA)?,
                 premultiplied: blend(true, D3D11_BLEND_ONE)?,
                 pixels: None,
+                upload: upload::Upload::new(device, context),
+                ink: [0; 4],
                 scene: None,
                 passes: [None, None],
+                world: None,
             })
         }
     }
@@ -316,37 +249,31 @@ impl Renderer {
             return Ok(());
         }
         if self.pixels.as_ref().is_none_or(|i| i.size != size) {
-            self.pixels = Some(Image::new(
-                &self.device,
-                size,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                false,
-            )?);
-            shown.dirty = vec![[0, 0, size.0, size.1]];
-        }
-        let texture = &self.pixels.as_ref().unwrap().texture;
-        let pitch = size.0 * 4;
-        for [x0, y0, x1, y1] in shown.dirty.drain(..) {
-            let area = D3D11_BOX {
-                left: x0,
-                top: y0,
-                front: 0,
-                right: x1,
-                bottom: y1,
-                back: 1,
-            };
-            let at = y0 as usize * pitch as usize + x0 as usize * 4;
+            upload::check_rgba(shown)?;
+            let image = Image::new(&self.device, size, DXGI_FORMAT_R8G8B8A8_UNORM, false)?;
+            // No earlier draw can be using a newly created texture.
             unsafe {
                 self.context.UpdateSubresource(
-                    texture,
+                    &image.texture,
                     0,
-                    Some(&area),
-                    shown.pixels[at..].as_ptr() as *const c_void,
-                    pitch,
+                    None,
+                    shown.pixels.as_ptr().cast(),
+                    size.0 * 4,
                     0,
                 )
             };
+            self.pixels = Some(image);
+            self.upload.replaced();
+            shown.dirty.clear();
+        } else if !shown.dirty.is_empty() {
+            self.upload.send(
+                &self.device,
+                &self.context,
+                &self.pixels.as_ref().unwrap().texture,
+                shown,
+            )?;
         }
+        self.ink = shown.ink.unwrap_or([0, 0, size.0, size.1]);
         Ok(())
     }
 
@@ -395,6 +322,7 @@ impl Renderer {
             c.OMSetDepthStencilState(&self.depth, 0);
         }
         let full = (desc.Width, desc.Height);
+        let mut blurred = false;
         for b in backdrops
             .iter()
             .filter(|b| b.alpha > 0.001 && b.sigma > 0.0)
@@ -404,19 +332,31 @@ impl Renderer {
                 ..b.clone()
             };
             self.glass(target, &screen, &desc, view.Format, full, &b)?;
+            blurred = true;
         }
-        let menu = self.pixels.as_ref().unwrap();
-        self.pass(
-            target,
-            full,
-            &self.menu,
-            &menu.view,
-            &self.premultiplied,
-            &Constants {
+        // SV_Position stays in target coordinates. Clip the viewport, keeping
+        // the original offset for the one-to-one load during a window drag.
+        let [l, t, r, b] = self.ink;
+        let x = l.saturating_add_signed(offset.0);
+        let y = t.saturating_add_signed(offset.1);
+        let right = r.saturating_add_signed(offset.0).min(full.0);
+        let bottom = b.saturating_add_signed(offset.1).min(full.1);
+        if x < right && y < bottom {
+            let menu = self.pixels.as_ref().unwrap();
+            let c = Constants {
                 area: [offset.0 as f32, offset.1 as f32, 0.0, 0.0],
                 ..Default::default()
-            },
-        );
+            };
+            self.pass_at(
+                target,
+                (x, y, right - x, bottom - y),
+                &self.menu,
+                &menu.view,
+                &self.premultiplied,
+                &c,
+            );
+            self.upload.sampled(blurred);
+        }
         Ok(())
     }
 
@@ -447,7 +387,7 @@ impl Renderer {
             1
         };
         let small = (w.div_ceil(n), h.div_ceil(n));
-        let scene = Image::ensure(&mut self.scene, &self.device, full, format, false)?;
+        let scene = Image::ensure(&mut self.scene, &self.device, full, format, None)?;
         unsafe {
             // The target cannot be read while bound.
             self.context.OMSetRenderTargets(None, None);
@@ -481,14 +421,14 @@ impl Renderer {
             &self.device,
             small,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
-            true,
+            Some(&self.context),
         )?;
         Image::ensure(
             two,
             &self.device,
             small,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
-            true,
+            Some(&self.context),
         )?;
         let (scene, one, two) = (
             self.scene.as_ref().unwrap(),
@@ -581,7 +521,8 @@ struct Saved {
     samplers: [Option<ID3D11SamplerState>; 1],
     views: [Option<ID3D11ShaderResourceView>; 1],
     raster: Option<ID3D11RasterizerState>,
-    ports: Vec<D3D11_VIEWPORT>,
+    ports: [D3D11_VIEWPORT; D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE as usize],
+    port_count: usize,
     targets: [Option<ID3D11RenderTargetView>; D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT as usize],
     stencil: Option<ID3D11DepthStencilView>,
     depth: Option<ID3D11DepthStencilState>,
@@ -595,7 +536,7 @@ impl Saved {
     fn take(c: &ID3D11DeviceContext) -> Self {
         unsafe {
             let (mut vs, mut hs, mut ds, mut gs, mut ps) = (None, None, None, None, None);
-            // Class instances are not kept. Use a context without class instances.
+            // The host must not use dynamic shader class instances.
             c.VSGetShader(&mut vs, None, None);
             c.HSGetShader(&mut hs, None, None);
             c.DSGetShader(&mut ds, None, None);
@@ -605,10 +546,10 @@ impl Saved {
             c.PSGetConstantBuffers(0, Some(&mut constants));
             c.PSGetSamplers(0, Some(&mut samplers));
             c.PSGetShaderResources(0, Some(&mut views));
-            let mut count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-            let mut ports = vec![D3D11_VIEWPORT::default(); count as usize];
+            let mut ports = [D3D11_VIEWPORT::default();
+                D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE as usize];
+            let mut count = ports.len() as u32;
             c.RSGetViewports(&mut count, Some(ports.as_mut_ptr()));
-            ports.truncate(count as usize);
             let mut targets = std::array::from_fn(|_| None);
             let mut stencil = None;
             c.OMGetRenderTargets(Some(&mut targets), Some(&mut stencil));
@@ -629,6 +570,7 @@ impl Saved {
                 views,
                 raster: c.RSGetState().ok(),
                 ports,
+                port_count: count as usize,
                 targets,
                 stencil,
                 depth,
@@ -647,7 +589,7 @@ impl Saved {
             c.OMSetBlendState(self.blend.as_ref(), Some(&self.factor), self.mask);
             c.OMSetDepthStencilState(self.depth.as_ref(), self.reference);
             c.RSSetState(self.raster.as_ref());
-            c.RSSetViewports(Some(&self.ports));
+            c.RSSetViewports(Some(&self.ports[..self.port_count]));
             c.PSSetShaderResources(0, Some(&self.views));
             c.PSSetSamplers(0, Some(&self.samplers));
             c.PSSetConstantBuffers(0, Some(&self.constants));
@@ -708,6 +650,27 @@ mod tests {
         (device.unwrap(), context.unwrap())
     }
 
+    #[test]
+    #[ignore = "Local renderer startup benchmark; run alone with --ignored --nocapture"]
+    fn renderer_startup() {
+        let (device, context) = warp();
+        let mut times = [0; 41];
+        for elapsed in &mut times {
+            let start = std::time::Instant::now();
+            let renderer = Renderer::new(&device, &context).unwrap();
+            *elapsed = start.elapsed().as_nanos();
+            drop(renderer);
+        }
+        let first = times[0];
+        times.sort_unstable();
+        println!(
+            "WARP renderer us: first={:.1} median={:.1} max={:.1}",
+            first as f64 / 1e3,
+            times[20] as f64 / 1e3,
+            times[40] as f64 / 1e3
+        );
+    }
+
     fn read(device: &ID3D11Device, context: &ID3D11DeviceContext, image: &Image) -> Vec<u8> {
         let (w, h) = image.size;
         unsafe {
@@ -736,6 +699,120 @@ mod tests {
             context.Unmap(&copy, 0);
             out
         }
+    }
+
+    #[test]
+    fn world_triangles_interpolate_rgba_and_restore_the_context() {
+        use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+        let (device, context) = warp();
+        let mut renderer = Renderer::new(&device, &context).unwrap();
+        let size = (64, 40);
+        let image = Image::new(&device, size, DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
+        let other = Image::new(&device, size, DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
+        let target = image.target.as_ref().unwrap();
+        let v = |x, y, rgba| WorldVertex {
+            x,
+            y,
+            color: u32::from_le_bytes(rgba),
+        };
+        // Opposite windings. The second triangle varies only alpha over blue.
+        let triangles = [
+            v(0.5, 0.5, [255, 0, 0, 255]),
+            v(32.5, 0.5, [0, 255, 0, 255]),
+            v(0.5, 32.5, [0, 0, 255, 255]),
+            v(32.5, 0.5, [255, 0, 0, 0]),
+            v(32.5, 32.5, [255, 0, 0, 255]),
+            v(64.5, 0.5, [255, 0, 0, 255]),
+        ];
+        let vertex_slots = || unsafe {
+            let (mut vb, mut stride, mut offset, mut cb) = (None, 0, 0, [None]);
+            context.IAGetVertexBuffers(0, 1, Some(&mut vb), Some(&mut stride), Some(&mut offset));
+            context.VSGetConstantBuffers(0, Some(&mut cb));
+            (vb, stride, offset, cb)
+        };
+        unsafe {
+            let mut vb = None;
+            let mut cb = None;
+            let mut desc = D3D11_BUFFER_DESC {
+                ByteWidth: 256,
+                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            device.CreateBuffer(&desc, None, Some(&mut vb)).unwrap();
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER.0 as u32;
+            device.CreateBuffer(&desc, None, Some(&mut cb)).unwrap();
+            context.ClearRenderTargetView(target, &[0., 0., 1., 0.25]);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+            context.IASetVertexBuffers(0, 1, Some(&vb), Some(&20), Some(&4));
+            context.VSSetConstantBuffers(0, Some(&[cb]));
+            context.VSSetShader(&renderer.vs, None);
+            context.PSSetShader(&renderer.menu, None);
+            context.PSSetShaderResources(0, Some(&[Some(image.view.clone())]));
+            context.OMSetRenderTargets(Some(&[other.target.clone()]), None);
+            context.OMSetBlendState(&renderer.opaque, Some(&[0.5; 4]), 0x55);
+            context.OMSetDepthStencilState(None, 42);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: 12.,
+                Height: 9.,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+        }
+        let before = Saved::take(&context);
+        let slots = vertex_slots();
+        assert_eq!(size_of::<WorldVertex>(), 12);
+        renderer.draw_world(target, size.0, size.1, &[]).unwrap();
+        assert!(
+            renderer
+                .draw_world(target, size.0, size.1, &triangles[..2])
+                .is_err()
+        );
+        renderer
+            .draw_world(target, size.0, size.1, &triangles)
+            .unwrap();
+        // Grow the buffer, then reuse it without disturbing any covered pixels.
+        for count in [300, 3] {
+            renderer
+                .draw_world(target, size.0, size.1, &vec![WorldVertex::default(); count])
+                .unwrap();
+        }
+        let after = Saved::take(&context);
+        assert_eq!(vertex_slots(), slots);
+        assert_eq!(after.layout, before.layout);
+        assert_eq!(after.topology, before.topology);
+        assert_eq!(after.vs, before.vs);
+        assert_eq!(after.ps, before.ps);
+        assert_eq!(after.views, before.views);
+        assert_eq!(after.targets, before.targets);
+        assert_eq!(after.raster, before.raster);
+        assert_eq!(
+            &after.ports[..after.port_count],
+            &before.ports[..before.port_count]
+        );
+        assert_eq!(
+            (after.depth, after.reference),
+            (before.depth, before.reference)
+        );
+        assert_eq!(
+            (after.blend, after.factor, after.mask),
+            (before.blend, before.factor, before.mask)
+        );
+        let pixels = read(&device, &context, &image);
+        let check = |x: usize, y: usize, expected: [u8; 4]| {
+            let at = (y * size.0 as usize + x) * 4;
+            let actual = &pixels[at..at + 4];
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(&a, b)| a.abs_diff(b) <= 1),
+                "{x},{y}: {actual:?} vs {expected:?}"
+            );
+        };
+        check(8, 8, [128, 64, 64, 255]);
+        check(16, 8, [64, 128, 64, 255]);
+        check(40, 8, [128, 0, 128, 159]);
+        check(30, 35, [0, 0, 255, 64]);
     }
 
     fn exact(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
@@ -789,12 +866,12 @@ mod tests {
             let mut shown = Shown {
                 width: w,
                 height: h,
-                pixels,
+                pixels: pixels.into(),
                 dirty: vec![[0, 0, w, h]],
                 ..Default::default()
             };
             let out = Image::new(&device, (w, h), DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
-            let game: Vec<u8> = (0..w * h)
+            let background: Vec<u8> = (0..w * h)
                 .flat_map(|i| [(i % w) as u8, (i / w) as u8, (i * 7 % 251) as u8, 255])
                 .collect();
             unsafe {
@@ -802,7 +879,7 @@ mod tests {
                     &out.texture,
                     0,
                     None,
-                    game.as_ptr() as *const c_void,
+                    background.as_ptr() as *const c_void,
                     w * 4,
                     0,
                 )
@@ -834,21 +911,549 @@ mod tests {
     }
 
     #[test]
+    fn bounded_menu_matches_the_full_pass_including_drag_and_glass() {
+        let (device, context) = warp();
+        let mut renderer = Renderer::new(&device, &context).unwrap();
+        for (w, h) in [(183u32, 127u32), (240, 156), (128, 99)] {
+            let ink = [13, 9, w - 24, h - 17];
+            let mut pixels = vec![0; (w * h * 4) as usize];
+            for y in ink[1]..ink[3] {
+                for x in ink[0]..ink[2] {
+                    pixels[((y * w + x) * 4) as usize..][..4].copy_from_slice(&[
+                        (x % 97) as u8,
+                        (y % 91) as u8,
+                        84,
+                        (100 + (x * y) % 156) as u8,
+                    ]);
+                }
+            }
+            let mut shown = Shown {
+                width: w,
+                height: h,
+                pixels: pixels.into(),
+                ..Default::default()
+            };
+            let backdrop = Backdrop {
+                bounds: kurbo::Rect::new(4., 7., 88., 89.),
+                radius: 7.,
+                sigma: 4.,
+                alpha: 0.81,
+            };
+            for format in [
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ] {
+                let out = Image::new(&device, (w, h), format, true).unwrap();
+                let background: Vec<u8> = (0..w * h * 4).map(|i| (i * 13 % 251) as u8).collect();
+                let mut render = |ink, offset| {
+                    shown.ink = ink;
+                    renderer.upload(&mut shown).unwrap();
+                    unsafe {
+                        context.UpdateSubresource(
+                            &out.texture,
+                            0,
+                            None,
+                            background.as_ptr().cast(),
+                            w * 4,
+                            0,
+                        )
+                    };
+                    renderer
+                        .draw(
+                            out.target.as_ref().unwrap(),
+                            std::slice::from_ref(&backdrop),
+                            offset,
+                        )
+                        .unwrap();
+                    read(&device, &context, &out)
+                };
+                for offset in [
+                    (0, 0),
+                    (15, 11),
+                    (-22, -13),
+                    (49, 34),
+                    (-85, 100),
+                    (500, -120),
+                ] {
+                    assert!(
+                        render(None, offset) == render(Some(ink), offset),
+                        "{format:?} {w} {offset:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "WARP compositing benchmark with completion fence; run alone in release"]
+    fn menu_pass_cost() {
+        let (device, context) = warp();
+        let mut renderer = Renderer::new(&device, &context).unwrap();
+        // A one-pixel read waits for this draw, without timing a full readback.
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1,
+            Height: 1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut copy = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut copy))
+                .unwrap()
+        };
+        let copy = copy.unwrap();
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440)] {
+            let (x, y) = (w / 2, h / 2);
+            let ink = [x - 630, y - 455, x + 630, y + 455];
+            let mut pixels = vec![0; (w * h * 4) as usize];
+            for line in ink[1]..ink[3] {
+                pixels[((line * w + ink[0]) * 4) as usize..((line * w + ink[2]) * 4) as usize]
+                    .fill(154);
+            }
+            let mut shown = Shown {
+                width: w,
+                height: h,
+                pixels: pixels.into(),
+                ..Default::default()
+            };
+            let out = Image::new(&device, (w, h), desc.Format, true).unwrap();
+            let area = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + 1,
+                bottom: y + 1,
+                back: 1,
+            };
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..544 {
+                for mode in [i % 2, 1 - i % 2] {
+                    shown.ink = (mode != 0).then_some(ink);
+                    renderer.upload(&mut shown).unwrap();
+                    let start = std::time::Instant::now();
+                    renderer
+                        .draw(out.target.as_ref().unwrap(), &[], (0, 0))
+                        .unwrap();
+                    unsafe {
+                        context.CopySubresourceRegion(
+                            &copy,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &out.texture,
+                            0,
+                            Some(&area),
+                        );
+                        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                        context
+                            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                            .unwrap();
+                        context.Unmap(&copy, 0);
+                    }
+                    let elapsed = start.elapsed().as_nanos();
+                    if i >= 32 {
+                        samples[mode].push(elapsed);
+                    }
+                }
+            }
+            for (name, mut times) in ["full", "bounded"].into_iter().zip(samples) {
+                times.sort_unstable();
+                let us = |q: usize| times[(times.len() * q).div_ceil(1000) - 1] as f64 / 1000.;
+                println!(
+                    "WARP menu {w}x{h} {name} n={} us median={:.2} p99={:.2} p99.9={:.2}",
+                    times.len(),
+                    us(500),
+                    us(990),
+                    us(999)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn resolve_source_tracks_shrinking_window() {
         let (device, _context) = warp();
         let mut source = None;
         for size in [(640, 480), (320, 240), (192, 300)] {
-            let image = Image::ensure(
-                &mut source,
-                &device,
-                size,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                false,
-            )
-            .unwrap();
+            let image = Image::ensure(&mut source, &device, size, DXGI_FORMAT_R8G8B8A8_UNORM, None)
+                .unwrap();
             assert_eq!(image.size, size);
         }
     }
+
+    #[test]
+    fn restores_empty_and_multiple_viewports() {
+        let (_, context) = warp();
+        let limit = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE as usize;
+        let ports: Vec<_> = (0..limit)
+            .map(|i| D3D11_VIEWPORT {
+                TopLeftX: i as f32 * 2.0,
+                TopLeftY: i as f32,
+                Width: 80.0 + i as f32,
+                Height: 120.0,
+                MinDepth: 0.125,
+                MaxDepth: 0.875,
+            })
+            .collect();
+        for n in [0, 1, 3, limit] {
+            unsafe {
+                context.RSSetViewports(Some(&ports[..n]));
+                let saved = Saved::take(&context);
+                context.RSSetViewports(Some(&ports[2..4]));
+                saved.restore(&context);
+                let mut actual = vec![D3D11_VIEWPORT::default(); limit];
+                let mut count = limit as u32;
+                context.RSGetViewports(&mut count, Some(actual.as_mut_ptr()));
+                assert_eq!(count as usize, n);
+                assert_eq!(&actual[..n], &ports[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_uploads_keep_the_last_pixels_and_leave_gaps_untouched() {
+        let (device, context) = warp();
+        let mut renderer = Renderer::new(&device, &context).unwrap();
+        let (width, height) = (385, 259);
+        let mut shown = Shown {
+            width,
+            height,
+            pixels: vec![37; (width * height * 4) as usize].into(),
+            ..Default::default()
+        };
+        renderer.upload(&mut shown).unwrap();
+        let mut expected = shown.pixels.to_vec();
+        for i in 0..5u8 {
+            std::sync::Arc::make_mut(&mut shown.pixels).fill(225 - i);
+            for [x0, y0, x1, y1] in [
+                [1, 0, 130, 128],
+                [130, 0, 320, 128],
+                [1, 128, 320, 256],
+                [1, 13, 12, 41],
+                [350, 240, width, height],
+            ] {
+                crate::live::add_damage(&mut shown.dirty, [x0, y0, x1, y1]);
+                for y in y0..y1 {
+                    let row = ((y * width + x0) * 4) as usize..((y * width + x1) * 4) as usize;
+                    expected[row.clone()].copy_from_slice(&shown.pixels[row]);
+                }
+            }
+            assert_eq!(shown.dirty.len(), 2);
+            renderer.upload(&mut shown).unwrap();
+            assert!(shown.dirty.is_empty());
+            assert!(read(&device, &context, renderer.pixels.as_ref().unwrap()) == expected);
+        }
+    }
+
+    #[test]
+    fn queued_uploads_keep_every_edge_pixel_and_recreate_on_another_device() {
+        let (device, context) = warp();
+        check_queued_uploads(device, context, true);
+    }
+
+    #[test]
+    #[ignore = "Requires a D3D11 hardware adapter"]
+    fn hardware_uploads_keep_every_edge_pixel_without_a_transfer_texture() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                Default::default(),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+        }
+        check_queued_uploads(device.unwrap(), context.unwrap(), false);
+    }
+
+    fn check_queued_uploads(device: ID3D11Device, context: ID3D11DeviceContext, software: bool) {
+        assert_eq!(software_adapter(&device).unwrap(), software);
+        let mut slot = None;
+        let renderer = Renderer::for_context(&mut slot, &device, &context).unwrap();
+        let (w, h) = (611, 435);
+        let out = Image::new(&device, (w, h), DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
+        let mut expected = vec![47; (w * h * 4) as usize];
+        let mut shown = Shown {
+            width: w,
+            height: h,
+            pixels: expected.clone().into(),
+            ..Default::default()
+        };
+        shown.dirty.push([w, 0, w + 1, 1]);
+        assert!(renderer.upload(&mut shown).is_err());
+        assert!(renderer.pixels.is_none() && shown.dirty.len() == 1);
+        shown.dirty.clear();
+        renderer.upload(&mut shown).unwrap();
+        assert!(renderer.upload.texture().is_none());
+        let mut tile = None;
+        for i in 0..32_u32 {
+            let renderer = Renderer::for_context(&mut slot, &device, &context).unwrap();
+            renderer
+                .draw(out.target.as_ref().unwrap(), &[], (0, 0))
+                .unwrap();
+            let x = i * 19 % (w - 266);
+            let y = i * 13 % (h - 295);
+            let pixels = std::sync::Arc::get_mut(&mut shown.pixels).unwrap();
+            // Deliberately change pixels OUTSIDE the uploads too, so copying
+            // the enclosing rectangle in place of separate edits would fail.
+            pixels.fill((i + 90) as u8);
+            for area @ [left, top, right, bottom] in [
+                [x, y, x + 261, y + 293],
+                [x + 244, y + 11, x + 262, y + 256],
+                [w - 1, 0, w, h],
+                [1, h - 1, 2, h],
+                [w, h, w, h],
+            ] {
+                for row in top..bottom {
+                    let range = ((row * w + left) * 4) as usize..((row * w + right) * 4) as usize;
+                    for (n, v) in pixels[range.clone()].iter_mut().enumerate() {
+                        *v = (i * 13 + row * 17 + n as u32 * 3) as u8;
+                    }
+                    expected[range.clone()].copy_from_slice(&pixels[range]);
+                }
+                shown.dirty.push(area);
+            }
+            renderer.upload(&mut shown).unwrap();
+            assert!(shown.dirty.is_empty());
+            assert_eq!(renderer.upload.texture().is_some(), software);
+            if let Some(current) = renderer.upload.texture() {
+                assert_eq!(tile.get_or_insert_with(|| current.clone()), current);
+            }
+            if i % 8 == 7 {
+                assert!(read(&device, &context, renderer.pixels.as_ref().unwrap()) == expected);
+            }
+        }
+        let (other, second) = warp();
+        let renderer = Renderer::for_context(&mut slot, &other, &second).unwrap();
+        assert!(renderer.pixels.is_none() && renderer.upload.texture().is_none());
+        // A new device must receive the full image even without pending edits.
+        renderer.upload(&mut shown).unwrap();
+        assert!(read(&other, &second, renderer.pixels.as_ref().unwrap()) == *shown.pixels);
+        renderer.upload.sampled(true);
+        shown.width = h;
+        shown.height = w;
+        shown.dirty.push([0, 0, w, h]);
+        assert!(renderer.upload(&mut shown).is_err());
+        assert_eq!(renderer.pixels.as_ref().unwrap().size, (w, h));
+        assert_eq!(shown.dirty, [[0, 0, w, h]]);
+        shown.dirty.clear();
+        renderer.upload(&mut shown).unwrap();
+        assert_eq!(renderer.pixels.as_ref().unwrap().size, (h, w));
+        shown.dirty.push([1, 0, h, 1]);
+        renderer.upload(&mut shown).unwrap();
+        assert!(renderer.upload.texture().is_none());
+        renderer.upload.sampled(true);
+        shown.dirty.push([0, 1, h, 2]);
+        renderer.upload(&mut shown).unwrap();
+        assert!(renderer.upload.texture().is_some());
+        assert!(read(&other, &second, renderer.pixels.as_ref().unwrap()) == *shown.pixels);
+    }
+
+    #[test]
+    fn upload_budget_follows_the_previous_draw_and_invalid_damage_is_retryable() {
+        let (device, context) = warp();
+        let mut r = Renderer::new(&device, &context).unwrap();
+        let (w, h) = (1027, 810);
+        let out = Image::new(&device, (w, h), DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
+        let target = out.target.as_ref().unwrap();
+        let mut s = Shown {
+            width: w,
+            height: h,
+            pixels: vec![37; (w * h * 4) as usize].into(),
+            ..Default::default()
+        };
+        r.upload(&mut s).unwrap();
+        r.draw(target, &[], (0, 0)).unwrap();
+        std::sync::Arc::make_mut(&mut s.pixels).fill(58);
+        s.dirty.push([0, 0, w, h]);
+        r.upload(&mut s).unwrap();
+        assert!(r.upload.texture().is_none());
+        assert!(read(&device, &context, r.pixels.as_ref().unwrap()) == *s.pixels);
+        let b = Backdrop {
+            bounds: kurbo::Rect::new(1., 2., 201., 106.),
+            radius: 8.,
+            sigma: 8.,
+            alpha: 1.,
+        };
+        r.draw(target, &[b], (0, 0)).unwrap();
+        let pixels = std::sync::Arc::make_mut(&mut s.pixels);
+        pixels.fill(157);
+        pixels.pop();
+        s.dirty.push([0, 0, w, h]);
+        assert!(r.upload(&mut s).is_err());
+        std::sync::Arc::make_mut(&mut s.pixels).push(157);
+        for bad in [[0, 0, w + 1, 1], [1, 1, 0, h], [0, 0, 1, u32::MAX]] {
+            s.dirty.push(bad);
+            assert!(r.upload(&mut s).is_err());
+            assert_eq!(s.dirty, [[0, 0, w, h], bad]);
+            s.dirty.pop();
+        }
+        assert!(
+            read(&device, &context, r.pixels.as_ref().unwrap())
+                .iter()
+                .all(|&b| b == 58)
+        );
+        r.upload(&mut s).unwrap();
+        assert!(r.upload.texture().is_some() && s.dirty.is_empty());
+        assert!(read(&device, &context, r.pixels.as_ref().unwrap()) == *s.pixels);
+    }
+
+    #[test]
+    fn deferred_uploads_use_the_right_origin_for_direct_and_discard_copies() {
+        let (device, immediate) = warp();
+        let mut deferred = None;
+        unsafe {
+            device
+                .CreateDeferredContext(0, Some(&mut deferred))
+                .unwrap()
+        };
+        let ctx = deferred.unwrap();
+        let mut r = Renderer::new(&device, &ctx).unwrap();
+        let (w, h) = (519, 291);
+        let mut s = Shown {
+            width: w,
+            height: h,
+            pixels: vec![0; (w * h * 4) as usize].into(),
+            ..Default::default()
+        };
+        for i in 0..5_u32 {
+            if i % 2 == 0 && i != 0 {
+                r.upload.sampled(false);
+            }
+            let pixels = std::sync::Arc::make_mut(&mut s.pixels);
+            for y in 21..h {
+                for x in 41..w {
+                    let at = ((y * w + x) * 4) as usize;
+                    pixels[at..at + 4].copy_from_slice(&[x as u8, y as u8, i as u8, 151]);
+                }
+            }
+            s.dirty.push([41, 21, w, h]);
+            r.upload(&mut s).unwrap();
+            assert_eq!(r.upload.texture().is_some(), i >= 2);
+            unsafe {
+                let mut commands = None;
+                ctx.FinishCommandList(false, Some(&mut commands)).unwrap();
+                immediate.ExecuteCommandList(&commands.unwrap(), true);
+            }
+            assert!(read(&device, &immediate, r.pixels.as_ref().unwrap()) == *s.pixels);
+        }
+    }
+
+    #[test]
+    fn glass_at_a_clipped_edge_does_not_sample_uninitialized_padding() {
+        let (device, context) = warp();
+        let mut r = Renderer::new(&device, &context).unwrap();
+        let (w, h) = (389, 258);
+        let out = Image::new(&device, (w, h), DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
+        let target = out.target.as_ref().unwrap();
+        let mut s = Shown {
+            width: w,
+            height: h,
+            pixels: vec![0; (w * h * 4) as usize].into(),
+            ..Default::default()
+        };
+        r.upload(&mut s).unwrap();
+        let color = [159u8, 48, 214, 255];
+        for (x, y, sigma) in [
+            (0, 0, 8.),
+            (388, 0, 48.),
+            (0, 257, 1.),
+            (0, 0, 14.),
+            (388, 257, 2.),
+        ] {
+            unsafe { context.ClearRenderTargetView(target, &color.map(|c| f32::from(c) / 255.)) };
+            let bounds = kurbo::Rect::new(x as f64, y as f64, w as f64, h as f64);
+            r.draw(
+                target,
+                &[Backdrop {
+                    bounds,
+                    radius: 0.,
+                    sigma,
+                    alpha: 1.,
+                }],
+                (0, 0),
+            )
+            .unwrap();
+            let result = read(&device, &context, &out);
+            assert!(
+                result.chunks_exact(4).all(|p| p == color),
+                "x={x} y={y} sigma={sigma}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "D3D11 upload CPU benchmark; run alone in release with --ignored --nocapture"]
+    fn upload_bands_cost() {
+        let (device, context) = warp();
+        let mut renderer = Renderer::new(&device, &context).unwrap();
+        let (width, height) = (1920, 1080);
+        let pixels: Vec<_> = (0..width * height * 4).map(|i| (i % 251) as u8).collect();
+        let mut shown = Shown {
+            width,
+            height,
+            pixels: pixels.into(),
+            ..Default::default()
+        };
+        renderer.upload(&mut shown).unwrap();
+        // Same 9 x 2 tile bands as compose::dirty_areas, over the menu only.
+        for pending in [1, 3] {
+            let mut bands = Vec::new();
+            let mut joined = Vec::new();
+            for _ in 0..pending {
+                for y in (128..896).step_by(128) {
+                    for x in (256_u32..1600).step_by(576) {
+                        let r = [x, y, (x + 576).min(1600), y + 128];
+                        bands.push(r);
+                        crate::live::add_damage(&mut joined, r);
+                    }
+                }
+            }
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..2112 {
+                for mode in [i % 2, 1 - i % 2] {
+                    shown.dirty.extend_from_slice([&bands, &joined][mode]);
+                    let start = std::time::Instant::now();
+                    renderer.upload(&mut shown).unwrap();
+                    let elapsed = start.elapsed().as_nanos();
+                    if i >= 64 {
+                        samples[mode].push(elapsed);
+                    }
+                }
+            }
+            for (areas, mut times) in [bands.len(), joined.len()].into_iter().zip(samples) {
+                times.sort_unstable();
+                let us = |q: usize| times[(times.len() * q).div_ceil(1000) - 1] as f64 / 1000.;
+                println!(
+                    "WARP pending={pending} areas={areas} n={} us median={:.2} p99={:.2} p99.9={:.2}",
+                    times.len(),
+                    us(500),
+                    us(990),
+                    us(999)
+                );
+            }
+        }
+        assert!(read(&device, &context, renderer.pixels.as_ref().unwrap()) == *shown.pixels);
+    }
+
     /// The glass is the region's Gaussian blur, the menu's pixels are blended
     /// premultiplied, and the context is left as found.
     #[test]
@@ -856,7 +1461,7 @@ mod tests {
         let (w, h) = (320u32, 240u32);
         let (device, context) = warp();
         let screen = Image::new(&device, (w, h), DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
-        let game: Vec<u8> = (0..w * h)
+        let background: Vec<u8> = (0..w * h)
             .flat_map(|i| {
                 let (x, y) = (i % w, i / w);
                 let v = if (x / 20 + y / 20) % 2 == 0 { 220 } else { 30 };
@@ -868,7 +1473,7 @@ mod tests {
                 &screen.texture,
                 0,
                 None,
-                game.as_ptr() as *const c_void,
+                background.as_ptr() as *const c_void,
                 w * 4,
                 0,
             )
@@ -885,7 +1490,7 @@ mod tests {
             let mut shown = Shown {
                 width: w,
                 height: h,
-                pixels,
+                pixels: pixels.into(),
                 ..Default::default()
             };
             let out = Image::new(&device, (w, h), DXGI_FORMAT_R8G8B8A8_UNORM, true).unwrap();
@@ -921,7 +1526,7 @@ mod tests {
             // The same region under the exact Gaussian, mirrored at its edges.
             let (bw, bh) = (240usize, 180usize);
             let region: Vec<u8> = (0..bh)
-                .flat_map(|y| game[((y + 30) * w as usize + 40) * 4..][..bw * 4].to_vec())
+                .flat_map(|y| background[((y + 30) * w as usize + 40) * 4..][..bw * 4].to_vec())
                 .collect();
             let want = exact(&region, bw, bh, sigma);
             let px = |b: &[u8], x: usize, y: usize, w: usize| -> [i32; 3] {
@@ -941,8 +1546,14 @@ mod tests {
             eprintln!("sigma {sigma}: off by {worst}");
             assert!(worst <= 3, "sigma {sigma}: off by {worst}");
             // Outside the region and its corner: untouched.
-            assert_eq!(px(&got, 10, 10, w as usize), px(&game, 10, 10, w as usize));
-            assert_eq!(px(&got, 40, 30, w as usize), px(&game, 40, 30, w as usize));
+            assert_eq!(
+                px(&got, 10, 10, w as usize),
+                px(&background, 10, 10, w as usize)
+            );
+            assert_eq!(
+                px(&got, 40, 30, w as usize),
+                px(&background, 40, 30, w as usize)
+            );
             // Premultiplied over: 128 + glass / 2.
             let (a, g) = (px(&got, 160, 110, w as usize), px(&want, 120, 80, bw));
             assert!(

@@ -112,8 +112,8 @@ fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// A live menu document: styled, laid out and painted on demand, with a clock
-/// for transitions and animations.
+/// A live HTML document. Surface dimensions and output pixels are physical;
+/// layout, hit testing and pointer coordinates use CSS pixels.
 pub struct Surface {
     pub clipboard: std::sync::Arc<clipboard::Clipboard>,
     wheel: scroll::Wheel,
@@ -121,14 +121,22 @@ pub struct Surface {
     doc: HtmlDocument,
     width: u32,
     height: u32,
+    scale: f32,
     now: std::time::Duration,
     cache: compose::Cache,
 }
 
 impl Surface {
     pub fn new(html: &str, width: u32, height: u32) -> Self {
+        Self::embedded(html, width, height, 1.0)
+    }
+
+    /// Resolve the first layout at the host's device pixels per CSS pixel.
+    pub fn embedded(html: &str, width: u32, height: u32, scale: f64) -> Self {
+        let scale = scale as f32;
+        assert!(scale.is_finite() && scale > 0.0);
         let clipboard = std::sync::Arc::new(clipboard::Clipboard::default());
-        let mut doc = load(html, width, height);
+        let mut doc = load(html, width, height, scale);
         doc.set_shell_provider(clipboard.clone());
         let mut surface = Self {
             doc,
@@ -137,6 +145,7 @@ impl Surface {
             pressed: None,
             width,
             height,
+            scale,
             now: std::time::Duration::ZERO,
             cache: compose::Cache::default(),
         };
@@ -169,7 +178,7 @@ impl Surface {
         Some((r.x as f32, r.y as f32, r.width as f32, r.height as f32))
     }
 
-    /// Centre of the first element matching `selector`, in surface pixels.
+    /// Centre of the first element matching `selector`, in CSS pixels.
     pub fn center_of(&self, selector: &str) -> Option<(f32, f32)> {
         let id = self.doc.query_selector(selector).ok()??;
         let r = dom::client_rect(&self.doc, id)?;
@@ -178,15 +187,35 @@ impl Surface {
 
     /// Give the document another viewport (the window was resized).
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.resize_scaled(width, height, self.scale());
+    }
+
+    /// Update physical dimensions and device scale in one layout change.
+    pub fn resize_scaled(&mut self, width: u32, height: u32, scale: f64) {
+        let scale = scale as f32;
+        assert!(scale.is_finite() && scale > 0.0);
         (self.width, self.height) = (width, height);
+        self.scale = scale;
         self.doc
-            .set_viewport(Viewport::new(width, height, 1.0, ColorScheme::Light));
+            .set_viewport(Viewport::new(width, height, scale, ColorScheme::Light));
+    }
+
+    /// Width and height in device pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Device pixels per CSS pixel.
+    pub fn scale(&self) -> f64 {
+        f64::from(self.scale)
     }
 
     /// Draw the current frame into `pixels()`, redrawing what changed.
     pub fn draw(&mut self) -> compose::Frame {
-        let scene = self.record();
-        compose::rasterize(&scene, self.width, self.height, &mut self.cache)
+        let (w, h) = self.size();
+        compose::draw_recorded(w, h, &mut self.cache, |scene| {
+            blitz_paint::paint_scene(scene, &mut self.doc, 1.0, w, h, 0, 0);
+        })
     }
 
     /// The last drawn frame, premultiplied RGBA.
@@ -199,7 +228,7 @@ impl Surface {
         self.wheel.active() || self.doc.is_animating()
     }
 
-    /// Pointer moved to (x, y) in surface pixels; true if hover changed.
+    /// Pointer moved to (x, y) in CSS pixels; true if hover changed.
     pub fn hover(&mut self, x: f32, y: f32) -> bool {
         self.doc.set_hover_to(x, y)
     }
@@ -388,8 +417,7 @@ impl Surface {
 
     /// Paint the current frame: straight RGBA and the backdrop regions.
     pub fn paint(&mut self) -> (Vec<u8>, Vec<compose::Backdrop>) {
-        let scene = self.record();
-        let frame = compose::rasterize(&scene, self.width, self.height, &mut self.cache);
+        let frame = self.draw();
         let mut buf = self.cache.pixels().to_vec();
         unpremultiply(&mut buf);
         (buf, frame.backdrops)
@@ -419,13 +447,13 @@ pub fn render_html(html: &str, width: u32, height: u32) -> Vec<u8> {
     surface.paint().0
 }
 
-fn load(html: &str, width: u32, height: u32) -> HtmlDocument {
+fn load(html: &str, width: u32, height: u32, scale: f32) -> HtmlDocument {
     let mut html = shim::shim_css(&expand_svg_uses(html));
     let head = html.find("<head>").map(|i| i + "<head>".len()).unwrap_or(0);
     html.insert_str(head, &format!("<style>{}</style>", shim::SHIM_CSS));
     let html = html.as_str();
     let config = DocumentConfig {
-        viewport: Some(Viewport::new(width, height, 1.0, ColorScheme::Light)),
+        viewport: Some(Viewport::new(width, height, scale, ColorScheme::Light)),
         net_provider: Some(DataUriNetProvider::shared(None)),
         // innerHTML for the app's markup.
         html_parser_provider: Some(std::sync::Arc::new(blitz_html::HtmlProvider)),

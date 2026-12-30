@@ -511,6 +511,19 @@ impl BaseDocument {
         }
     }
 
+    /// cycles: return an image-backed canvas to its initial empty state when
+    /// a recycled gallery card starts waiting for a different picture.
+    pub fn clear_canvas_picture(&mut self, id: NodeId) {
+        let Some(node) = self.get_node_mut(id) else { return };
+        let Some(element) = node.element_data_mut() else { return };
+        if element.name.local == local_name!("canvas")
+            && matches!(element.special_data, SpecialElementData::Image(_))
+        {
+            element.special_data = SpecialElementData::None;
+            node.insert_damage(ALL_DAMAGE);
+        }
+    }
+
     /// Create a new (empty) [`BaseDocument`] with the specified configuration
     pub fn new(config: DocumentConfig) -> Self {
         init_stylo_prefs();

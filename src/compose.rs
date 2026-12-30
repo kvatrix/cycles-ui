@@ -202,7 +202,7 @@ fn draw<S: PaintScene>(painter: &mut S, cmd: &RenderCommand, by: Affine) {
 
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Hash64(u64);
 
 impl Hash64 {
@@ -218,6 +218,16 @@ impl Hash64 {
     }
     fn affine(&mut self, a: &Affine) {
         a.as_coeffs().into_iter().for_each(|v| self.f(v));
+    }
+    fn stroke(&mut self, s: &kurbo::Stroke) {
+        self.f(s.width);
+        self.u(s.join as u64 | (s.start_cap as u64) << 8 | (s.end_cap as u64) << 16);
+        self.f(s.miter_limit);
+        self.f(s.dash_offset);
+        self.u(s.dash_pattern.len() as u64);
+        for &dash in &s.dash_pattern {
+            self.f(dash);
+        }
     }
     fn path(&mut self, p: &BezPath) {
         let pt = |h: &mut Self, p: &kurbo::Point| {
@@ -266,7 +276,12 @@ impl Hash64 {
                 self.u(2);
                 self.u(i.image.data.id());
                 self.u((i.image.width as u64) << 32 | i.image.height as u64);
-                self.debug(&i.sampler);
+                self.u(i.image.format as u64 | (i.image.alpha_type as u64) << 8);
+                let s = i.sampler;
+                self.u(s.x_extend as u64
+                    | (s.y_extend as u64) << 8
+                    | (s.quality as u64) << 16
+                    | (s.alpha.to_bits() as u64) << 32);
             }
             Paint::Gradient(g) => {
                 self.u(3);
@@ -300,7 +315,7 @@ impl Hash64 {
                 self.u(tag);
                 at.into_iter().for_each(|v| self.f(v));
                 self.u(g.extend as u64);
-                self.debug(&(g.interpolation_cs, g.hue_direction));
+                self.u(g.interpolation_cs as u64 | (g.hue_direction as u64) << 16);
                 self.u(g.interpolation_alpha_space as u64);
                 for s in g.stops.iter() {
                     let [a, b, c, d] = s.color.components.map(|v| v.to_bits() as u64);
@@ -335,9 +350,7 @@ fn hash_command(cmd: &RenderCommand) -> u64 {
         RenderCommand::PushLayer(c) => {
             h = Hash64::new(11);
             h.u(c.fill as u64);
-            if c.blend != BlendMode::default() {
-                h.debug(&c.blend);
-            }
+            h.u(c.blend.mix as u64 | (c.blend.compose as u64) << 16);
             h.u(c.alpha.to_bits() as u64);
             h.affine(&c.transform);
             h.path(&c.clip);
@@ -356,14 +369,15 @@ fn hash_command(cmd: &RenderCommand) -> u64 {
         }
         RenderCommand::PushMaskLayer(c) => {
             h = Hash64::new(13);
-            h.debug(&(c.fill, c.mode));
+            h.u(c.fill as u64 | (c.mode as u64) << 8);
             h.affine(&c.transform);
             h.path(&c.clip);
         }
         RenderCommand::PopLayer => h = Hash64::new(14),
         RenderCommand::Stroke(c) => {
             h = Hash64::new(15);
-            h.debug(&c.style);
+            h.stroke(&c.style);
+            h.u(c.anti_aliasing as u64);
             h.affine(&c.transform);
             h.brush(&c.brush);
             brush_at(&mut h, &c.brush_transform);
@@ -371,7 +385,7 @@ fn hash_command(cmd: &RenderCommand) -> u64 {
         }
         RenderCommand::Fill(c) => {
             h = Hash64::new(16);
-            h.u(c.fill as u64);
+            h.u(c.fill as u64 | (c.anti_aliasing as u64) << 8);
             h.affine(&c.transform);
             h.brush(&c.brush);
             brush_at(&mut h, &c.brush_transform);
@@ -382,13 +396,24 @@ fn hash_command(cmd: &RenderCommand) -> u64 {
             h.u(c.font_data.data.id());
             h.u(c.font_data.index as u64);
             h.u(c.font_size.to_bits() as u64);
-            h.debug(&(
-                c.pixel_snap,
-                &c.normalized_coords,
-                c.embolden,
-                &c.style,
-                c.glyph_transform,
-            ));
+            h.u(c.pixel_snap as u64 | (c.anti_aliasing as u64) << 8);
+            h.u(c.normalized_coords.len() as u64);
+            for &coord in &c.normalized_coords {
+                h.u(coord as u16 as u64);
+            }
+            h.f(c.embolden.x);
+            h.f(c.embolden.y);
+            match &c.style {
+                peniko::Style::Fill(fill) => h.u(*fill as u64),
+                peniko::Style::Stroke(stroke) => {
+                    h.u(2);
+                    h.stroke(stroke);
+                }
+            }
+            h.u(c.glyph_transform.is_some() as u64);
+            if let Some(t) = &c.glyph_transform {
+                h.affine(t);
+            }
             h.brush(&c.brush);
             h.u(c.brush_alpha.to_bits() as u64);
             h.affine(&c.transform);
@@ -399,7 +424,23 @@ fn hash_command(cmd: &RenderCommand) -> u64 {
         }
         RenderCommand::BoxShadow(c) => {
             h = Hash64::new(18);
-            h.debug(c);
+            h.affine(&c.transform);
+            h.u(c.kind as u64);
+            let b = c.box_shape.rect;
+            for v in [
+                b.x0, b.y0, b.x1, b.y1, c.offset.x, c.offset.y, c.spread, c.std_dev,
+            ] {
+                h.f(v);
+            }
+            let r = c.box_shape.radii;
+            for corner in [r.top_left, r.top_right, r.bottom_right, r.bottom_left] {
+                h.f(corner.x);
+                h.f(corner.y);
+            }
+            c.color
+                .components
+                .into_iter()
+                .for_each(|v| h.u(v.to_bits() as u64));
         }
     }
     h.0
@@ -415,22 +456,23 @@ struct Mark {
 /// A command list with marks, built in order: bounds are clipped by the
 /// layers open at each command, so a layer that misses a region takes its
 /// whole content with it.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Marked {
     commands: Vec<RenderCommand>,
     marks: Vec<Mark>,
     open: Vec<Rect>,
     /// Opacity of each open layer.
     alphas: Vec<f32>,
+    /// Bounds of commands that can leave non-transparent pixels. Kept apart
+    /// from the tile hashes: moving a band origin changes subpixel rounding.
+    ink: Option<Rect>,
 }
 
 impl Marked {
     fn new(surface: Rect) -> Self {
         Marked {
-            commands: Vec::new(),
-            marks: Vec::new(),
             open: vec![surface],
-            alphas: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -468,6 +510,36 @@ impl Marked {
             }
             RenderCommand::Fill(c) => shape(&c.transform, &c.shape, 1.0),
         };
+        let ink = match &cmd {
+            RenderCommand::BoxShadow(c) if c.std_dev == 0.0 => {
+                // The backend clips an inset to the box. An outer shadow is a
+                // fill of the spread box translated by its offset. A changing
+                // window rim should not invalidate the entire desktop.
+                let area = if c.kind == anyrender::BoxShadowKind::Inset {
+                    c.box_shape.rect
+                } else {
+                    c.box_shape.spread(c.spread).rect + c.offset
+                };
+                within(c.transform.transform_rect_bbox(area).inflate(1.0, 1.0))
+            }
+            RenderCommand::Fill(c) if matches!(&c.brush, Paint::Solid(s) if s.components[3] == 0.) => {
+                Rect::ZERO
+            }
+            RenderCommand::PushLayer(_)
+            | RenderCommand::PushClipLayer(_)
+            | RenderCommand::PushMaskLayer(_)
+            | RenderCommand::PopLayer => Rect::ZERO,
+            RenderCommand::Stroke(c) => {
+                // The tile estimate uses a uniform scale. Be conservative for
+                // skew and nonuniform transforms when bounding the full frame.
+                let [a, b, x, d, _, _] = c.transform.as_coeffs();
+                if a == d && b == -x { bounds } else { clip }
+            }
+            _ => bounds,
+        };
+        if ink.width() > 0. && ink.height() > 0. {
+            self.ink = Some(self.ink.map_or(ink, |r| r.union(ink)));
+        }
         if is_push(&cmd) {
             self.open.push(bounds);
             self.alphas.push(if let RenderCommand::PushLayer(c) = &cmd {
@@ -512,10 +584,6 @@ impl Marked {
     }
 
     /// What `area` shows so far; open layers are closed.
-    fn raster(&self, area: Rect) -> Vec<u8> {
-        self.raster_into(area, &mut None, Vec::new())
-    }
-
     fn raster_into(
         &self,
         area: Rect,
@@ -599,6 +667,9 @@ pub(crate) const RASTER: &str = "cycles-ui raster";
 
 struct Pool {
     spare: Vec<Vec<u8>>,
+    // A single dirty band is cheaper to paint locally. Reuse its bounded
+    // image cache just as the band workers do.
+    local: Option<VelloCpuImageRenderer>,
     jobs: Option<std::sync::mpsc::Sender<Job>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -638,6 +709,7 @@ impl Pool {
             .collect();
         Pool {
             spare: Vec::new(),
+            local: None,
             jobs: Some(jobs),
             threads,
         }
@@ -648,14 +720,18 @@ impl Pool {
             self.spare.push(buf);
         }
     }
-    fn raster(&mut self, scene: &Arc<Marked>, areas: Vec<Rect>) -> Vec<(Rect, Vec<u8>)> {
+
+    fn raster(
+        &mut self,
+        scene: &Arc<Marked>,
+        areas: impl ExactSizeIterator<Item = Rect>,
+    ) -> Vec<(Rect, Vec<u8>)> {
         if areas.len() < 2 || self.threads.is_empty() {
             return areas
-                .into_iter()
                 .map(|a| {
                     (
                         a,
-                        scene.raster_into(a, &mut None, self.spare.pop().unwrap_or_default()),
+                        scene.raster_into(a, &mut self.local, self.spare.pop().unwrap_or_default()),
                     )
                 })
                 .collect();
@@ -678,7 +754,7 @@ impl Pool {
     fn whole(&mut self, scene: &Arc<Marked>, area: Rect) -> Vec<u8> {
         const ROWS: f64 = 128.0;
         if area.width() * area.height() < 65536.0 {
-            return scene.raster(area);
+            return scene.raster_into(area, &mut self.local, Vec::new());
         }
         let bands = (0..(area.height() / ROWS).ceil() as usize).map(|i| {
             let top = area.y0 + i as f64 * ROWS;
@@ -686,7 +762,7 @@ impl Pool {
         });
         let row = area.width() as usize * 4;
         let mut out = vec![0; row * area.height() as usize];
-        for (band, pixels) in self.raster(scene, bands.collect()) {
+        for (band, pixels) in self.raster(scene, bands) {
             let at = (band.y0 - area.y0) as usize * row;
             out[at..at + pixels.len()].copy_from_slice(&pixels);
             self.recycle(pixels);
@@ -733,10 +809,10 @@ fn is_push(c: &RenderCommand) -> bool {
     )
 }
 
-/// Index of the PopLayer closing the layer pushed at `open`.
-fn matching_pop(commands: &[RenderCommand], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for (i, c) in commands.iter().enumerate().skip(open) {
+/// Index of the closing PopLayer in the commands following a push.
+fn matching_pop(commands: &[RenderCommand]) -> Option<usize> {
+    let mut depth = 1;
+    for (i, c) in commands.iter().enumerate() {
         if is_push(c) {
             depth += 1;
         } else if matches!(c, RenderCommand::PopLayer) {
@@ -753,25 +829,37 @@ fn matching_pop(commands: &[RenderCommand], open: usize) -> Option<usize> {
 /// layer's content is rasterized alone, the effects run on it in sRGB, and the
 /// result is drawn in the layer's place. Inner filtered layers go first.
 fn expand_filters(
-    commands: Vec<RenderCommand>,
+    commands: &mut Vec<RenderCommand>,
+    out: &mut Vec<RenderCommand>,
     width: u32,
     height: u32,
     cache: &mut Cache,
-) -> Vec<RenderCommand> {
-    let mut out = Vec::with_capacity(commands.len());
-    let mut i = 0;
-    while i < commands.len() {
-        let filtered = matches!(&commands[i], RenderCommand::PushLayer(l) if l.filter.is_some());
-        let Some(close) = filtered.then(|| matching_pop(&commands, i)).flatten() else {
-            out.push(commands[i].clone());
-            i += 1;
+) {
+    let filtered =
+        |cmd: &RenderCommand| matches!(cmd, RenderCommand::PushLayer(l) if l.filter.is_some());
+    if !commands.iter().any(filtered) {
+        return;
+    }
+    // Alternate the recording and preparation buffers. A single CSS filter
+    // would otherwise allocate a third full-size list on every draw.
+    debug_assert!(out.is_empty());
+    out.reserve(commands.len());
+    let mut input = commands.drain(..);
+    while let Some(cmd) = input.next() {
+        let Some(close) = filtered(&cmd)
+            .then(|| matching_pop(input.as_slice()))
+            .flatten()
+        else {
+            out.push(cmd);
             continue;
         };
-        let RenderCommand::PushLayer(layer) = commands[i].clone() else {
+        let RenderCommand::PushLayer(mut layer) = cmd else {
             unreachable!()
         };
-        let filter = layer.filter.clone().unwrap();
-        let content = expand_filters(commands[i + 1..close].to_vec(), width, height, cache);
+        let filter = layer.filter.take().unwrap();
+        let mut content = input.by_ref().take(close).collect();
+        expand_filters(&mut content, &mut Vec::new(), width, height, cache);
+        input.next(); // The matching pop; the flattened layer gets its own.
 
         // The filter region in device space, clamped to the surface.
         let region = filter
@@ -796,12 +884,11 @@ fn expand_filters(
             device.x1.ceil().min(width as f64),
             device.y1.ceil().min(height as f64),
         );
-        let mut plain = layer;
-        plain.filter = None;
-        out.push(RenderCommand::PushLayer(plain));
+        let [a, b, _, _, _, _] = layer.transform.as_coeffs();
+        out.push(RenderCommand::PushLayer(layer));
         if area.width() >= 1.0 && area.height() >= 1.0 {
             let (w, h) = (area.width() as usize, area.height() as usize);
-            let scale = layer_scale(&commands[i]);
+            let scale = (a * a + b * b).sqrt();
             let mut key = Hash64::new(31);
             [area.x0, area.y0, area.x1, area.y1, scale]
                 .into_iter()
@@ -818,19 +905,9 @@ fn expand_filters(
             out.push(image_fill(image, area));
         }
         out.push(RenderCommand::PopLayer);
-        i = close + 1;
     }
-    out
-}
-
-fn layer_scale(cmd: &RenderCommand) -> f64 {
-    match cmd {
-        RenderCommand::PushLayer(l) => {
-            let [a, b, _, _, _, _] = l.transform.as_coeffs();
-            (a * a + b * b).sqrt()
-        }
-        _ => 1.0,
-    }
+    drop(input);
+    std::mem::swap(commands, out);
 }
 
 /// Run one filter effect on premultiplied RGBA in place (sRGB values).
@@ -877,7 +954,7 @@ fn apply_effect<I>(effect: &FilterEffect<I>, rgba: &mut [u8], w: usize, h: usize
                     }
                 }
             }
-            let alpha = blur_mask(&alpha, w, h, sigma);
+            let alpha = blur_owned(alpha, w, h, sigma);
             let c = s.color.premultiply().to_rgba8();
             for (i, k) in alpha.iter().enumerate() {
                 let px = &mut rgba[i * 4..i * 4 + 4];
@@ -897,9 +974,9 @@ fn gaussian_zero(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
     let mut out = src.to_vec();
     for c in 0..4 {
         let channel: Vec<f32> = src.chunks_exact(4).map(|p| p[c] as f32).collect();
-        let blurred = blur_mask(&channel, w, h, sigma);
+        let blurred = blur_owned(channel, w, h, sigma);
         for (i, v) in blurred.iter().enumerate() {
-            out[i * 4 + c] = v.round().clamp(0.0, 255.0) as u8;
+            out[i * 4 + c] = rounded_channel(*v);
         }
     }
     out
@@ -975,24 +1052,43 @@ const TILE: usize = 64;
 /// tiles showed.
 #[derive(Default)]
 pub struct Cache {
+    /// Recycle the two command buffers without retaining any scene resources.
+    scratch: Marked,
+    prepared: Vec<RenderCommand>,
     /// Shadows, filtered layers and blurred backdrops.
-    images: std::collections::HashMap<u64, (ImageData, u64)>,
+    images: std::collections::HashMap<u64, CachedImage>,
+    /// A window fade changes the colour but keeps its shadow's geometry.
+    shadow: Option<ShadowMask>,
     /// Text runs as drawn (None: left to the vector rasterizer).
     runs: std::collections::HashMap<u64, (Option<RenderCommand>, u64)>,
     frame: u64,
     /// DirectWrite glyphs; created on first use (None inside when unavailable
     /// or turned off with `CYCLES_UI_TEXT=off`).
     text: Option<Option<crate::text::Text>>,
-    tiles: Vec<u64>,
+    tiles: Vec<Hash64>,
+    next_tiles: Vec<Hash64>,
     size: (u32, u32),
+    ink: Rect,
     /// The last frame, premultiplied RGBA.
     pixels: Vec<u8>,
     pool: Option<Pool>,
-    /// The last frame's commands by content, to find a lone changing picture.
-    marks: Vec<u64>,
+    /// A changing picture may use the split only if it stayed in the same box.
+    marks: Vec<Mark>,
     /// What the rest of the last such frame was, and its two halves.
     still: u64,
     split: Option<Split>,
+}
+
+struct CachedImage {
+    image: ImageData,
+    used: u64,
+    steady: bool,
+}
+
+impl CachedImage {
+    fn transient(&self) -> bool {
+        !self.steady && self.image.data.len() >= 256 * 1024
+    }
 }
 
 /// Everything under and everything over a picture that changes every frame
@@ -1026,26 +1122,48 @@ impl Cache {
     fn next_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
-        self.images.retain(|_, (_, used)| frame - *used <= 30);
+        // A window fade can produce a new multi-megabyte shadow and backdrop
+        // at every step. Keep the last frame for incremental painting, but do
+        // not leave thirty transient copies resident while the menu sleeps.
+        // Stable images (including the fully open window) survive a transition.
+        self.images.retain(|_, item| {
+            let age = frame - item.used;
+            age <= 1 || (age <= 30 && !item.transient())
+        });
         self.runs.retain(|_, (_, used)| frame - *used <= 30);
     }
 
     fn image(&mut self, key: u64, make: impl FnOnce() -> ImageData) -> ImageData {
-        let entry = self.images.entry(key).or_insert_with(|| (make(), 0));
-        entry.1 = self.frame;
-        entry.0.clone()
+        let entry = self.images.entry(key).or_insert_with(|| CachedImage {
+            image: make(),
+            used: self.frame,
+            steady: false,
+        });
+        entry.steady |= entry.used != self.frame;
+        entry.used = self.frame;
+        entry.image.clone()
     }
 
     /// The last frame, premultiplied RGBA.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+
+    pub(crate) fn ink(&self) -> [u32; 4] {
+        let b = self.ink;
+        [b.x0.floor(), b.y0.floor(), b.x1.ceil(), b.y1.ceil()].map(|v| v as u32)
+    }
+
+    /// Live swaps this allocation with the previous picture, then restores
+    /// the changed regions before the next incremental raster.
+    pub(crate) fn pixel_storage(&mut self) -> &mut Vec<u8> {
+        &mut self.pixels
+    }
 }
-/// [`shadow_image`] of a large box: the blur is the same all along an edge, so
-/// a box just large enough for its corners is blurred once, whatever the size,
-/// and its middle row and column are repeated.
+/// The blur is constant along each straight edge. Only shade a box large
+/// enough for the four corners, including the complete blur kernel.
 #[allow(clippy::too_many_arguments)]
-fn stretched_shadow(
+fn compact_shadow(
     shape: &NonUniformRoundedRect,
     area: Rect,
     w: usize,
@@ -1066,7 +1184,8 @@ fn stretched_shadow(
     let cw = least(radius.0, b.x0 - area.x0, area.x1 - b.x1).min(w);
     let ch = least(radius.1, b.y0 - area.y0, area.y1 - b.y1).min(h);
     if (cw, ch) == (w, h) {
-        return shadow_image(shape, area, w, h, sigma, inset, color);
+        let key = shadow_key(shape, area, w, h, sigma, inset, color);
+        return cache.image(key, || shadow_image(shape, area, w, h, sigma, inset, color));
     }
     let (dx, dy) = (w - cw, h - ch);
     let mut small = *shape;
@@ -1078,9 +1197,40 @@ fn stretched_shadow(
     );
     let small_area = Rect::new(0.0, 0.0, cw as f64, ch as f64);
     let key = shadow_key(&small, small_area, cw, ch, sigma, inset, color);
-    let image = cache.image(key, || {
-        shadow_image(&small, small_area, cw, ch, sigma, inset, color)
-    });
+    if cache.images.contains_key(&key) || !(65536..=262144).contains(&(cw * ch)) {
+        cache.image(key, || {
+            shadow_image(&small, small_area, cw, ch, sigma, inset, color)
+        })
+    } else {
+        // Keep only one large, stretched shadow's mask (at most 1 MiB).
+        // Compare geometry exactly, including its fractional pixel position.
+        if cache
+            .shadow
+            .as_ref()
+            .is_none_or(|m| m.shape != small || m.size != (cw, ch) || m.sigma != sigma)
+        {
+            let coverage = shadow_coverage(&small, small_area, cw, ch, sigma);
+            cache.shadow = Some(ShadowMask {
+                shape: small,
+                size: (cw, ch),
+                sigma,
+                coverage,
+            });
+        }
+        let image = tint_shadow(
+            &cache.shadow.as_ref().unwrap().coverage,
+            cw,
+            ch,
+            inset,
+            color,
+        );
+        cache.image(key, || image)
+    }
+}
+
+fn stretch(image: &ImageData, w: usize, h: usize) -> ImageData {
+    let (cw, ch) = (image.width as usize, image.height as usize);
+    let (dx, dy) = (w - cw, h - ch);
     let (src, mx, my) = (image.data.data(), cw / 2, ch / 2);
     let mut rgba = vec![0u8; w * h * 4];
     for (y, out) in rgba.chunks_exact_mut(w * 4).enumerate() {
@@ -1100,6 +1250,64 @@ fn stretched_shadow(
         right.copy_from_slice(&row[mx * 4..]);
     }
     image_data(rgba, w, h)
+}
+
+/// Keep large shadows and backdrops small even during a resize. Each quadrant
+/// includes the centre texel. The Pad sampler repeats it to the joins, just
+/// like `stretch`, with no scaling or fractional seams between rectangles.
+fn quadrants(
+    image: &ImageData,
+    area: Rect,
+    cache: &mut Cache,
+    emit: &mut dyn FnMut(RenderCommand),
+) {
+    let (cw, ch) = (image.width as usize, image.height as usize);
+    let halves = |src: usize, dst: usize| {
+        if src == dst {
+            return [(0, src, 0, dst, 0), (0, 0, 0, 0, 0)];
+        }
+        let mid = src / 2;
+        [
+            (0, mid + 1, 0, dst / 2, 0),
+            (mid, src, dst / 2, dst, mid + dst - src),
+        ]
+    };
+    let src = image.data.data();
+    for (j, (t, b, y0, y1, y)) in halves(ch, area.height() as usize).into_iter().enumerate() {
+        if t == b {
+            continue;
+        }
+        for (i, (l, r, x0, x1, x)) in halves(cw, area.width() as usize).into_iter().enumerate() {
+            if l == r {
+                continue;
+            }
+            let mut key = Hash64::new(42);
+            key.u(image.data.id());
+            key.u((j * 2 + i) as u64);
+            key.u(((r - l) as u64) << 32 | (b - t) as u64);
+            let tile = cache.image(key.0, || {
+                let mut pixels = Vec::with_capacity((r - l) * (b - t) * 4);
+                for row in t..b {
+                    pixels.extend_from_slice(&src[(row * cw + l) * 4..(row * cw + r) * 4]);
+                }
+                image_data(pixels, r - l, b - t)
+            });
+            let bounds = Rect::new(
+                area.x0 + x0 as f64,
+                area.y0 + y0 as f64,
+                area.x0 + x1 as f64,
+                area.y0 + y1 as f64,
+            );
+            emit(RenderCommand::Fill(FillCommand {
+                fill: Fill::NonZero,
+                transform: Affine::IDENTITY,
+                brush: Paint::Image(ImageBrush::new(tile)),
+                brush_transform: Some(Affine::translate((area.x0 + x as f64, area.y0 + y as f64))),
+                shape: bounds.to_path(0.1),
+                anti_aliasing: AntiAliasing::default(),
+            }));
+        }
+    }
 }
 
 /// The image depends on the shape relative to the area, not on where it is.
@@ -1140,8 +1348,20 @@ fn shadow_key(
     key.0
 }
 
-/// The shadow image: coverage of the shape (the hole, for an inset shadow),
-/// blurred, times the colour.
+struct ShadowMask {
+    shape: NonUniformRoundedRect,
+    size: (usize, usize),
+    sigma: f64,
+    coverage: Vec<f32>,
+}
+
+/// Rounded and clamped to a byte. Just below 0.5, adding 0.5 can itself
+/// round to 1.0; keep that case separate from the saturating cast.
+#[inline]
+fn rounded_channel(v: f32) -> u8 {
+    if v < 0.5 { 0 } else { (v + 0.5) as u8 }
+}
+
 fn shadow_image(
     shape: &NonUniformRoundedRect,
     area: Rect,
@@ -1151,6 +1371,22 @@ fn shadow_image(
     inset: bool,
     color: peniko::color::PremulRgba8,
 ) -> ImageData {
+    tint_shadow(
+        &shadow_coverage(shape, area, w, h, sigma),
+        w,
+        h,
+        inset,
+        color,
+    )
+}
+
+fn shadow_coverage(
+    shape: &NonUniformRoundedRect,
+    area: Rect,
+    w: usize,
+    h: usize,
+    sigma: f64,
+) -> Vec<f32> {
     let b = shape.rect;
     let rr = &shape.radii;
     let rx = rr
@@ -1193,28 +1429,33 @@ fn shadow_image(
             mask[y * w + x] = n as f32 / 16.0;
         }
     }
-    let blurred = blur_mask(&mask, w, h, sigma as f32);
+    blur_owned(mask, w, h, sigma as f32)
+}
+
+fn tint_shadow(
+    blurred: &[f32],
+    w: usize,
+    h: usize,
+    inset: bool,
+    color: peniko::color::PremulRgba8,
+) -> ImageData {
     let mut rgba = vec![0u8; w * h * 4];
-    for (i, m) in blurred.iter().enumerate() {
+    let channels = [color.r, color.g, color.b, color.a].map(f32::from);
+    for (pixel, m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(blurred) {
         let k = if inset { 1.0 - m } else { *m }.clamp(0.0, 1.0);
-        rgba[i * 4] = (color.r as f32 * k).round() as u8;
-        rgba[i * 4 + 1] = (color.g as f32 * k).round() as u8;
-        rgba[i * 4 + 2] = (color.b as f32 * k).round() as u8;
-        rgba[i * 4 + 3] = (color.a as f32 * k).round() as u8;
+        *pixel = channels.map(|v| rounded_channel(v * k));
     }
-    ImageData {
-        data: Blob::new(Arc::new(rgba)),
-        format: ImageFormat::Rgba8,
-        alpha_type: ImageAlphaType::AlphaPremultiplied,
-        width: w as u32,
-        height: h as u32,
-    }
+    image_data(rgba, w, h)
 }
 
 /// A blurred box shadow drawn the way Skia draws it (a gaussian blur of the
 /// shadow shape's coverage mask), as fill commands. None when the transform
 /// isn't an axis-aligned uniform scale (then the backend draws it).
-fn shadow_commands(cmd: &BoxShadowCommand, cache: &mut Cache) -> Option<Vec<RenderCommand>> {
+fn shadow_commands(
+    cmd: &BoxShadowCommand,
+    cache: &mut Cache,
+    out: &mut Vec<RenderCommand>,
+) -> Option<()> {
     let [a, b, c, d, e, f] = cmd.transform.as_coeffs();
     if b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() > 1e-9 || cmd.std_dev <= 0.0 {
         return None;
@@ -1251,34 +1492,40 @@ fn shadow_commands(cmd: &BoxShadowCommand, cache: &mut Cache) -> Option<Vec<Rend
     let color = cmd.color.premultiply().to_rgba8();
 
     let key = shadow_key(&shape, area, w, h, sigma, inset, color);
-    let ready = cache.images.contains_key(&key);
-    let made = (!ready).then(|| stretched_shadow(&shape, area, w, h, sigma, inset, color, cache));
-    let image = cache.image(key, || made.unwrap());
-    let fill = image_fill(image, area);
-    Some(if geometry.needs_clip() {
-        vec![
-            RenderCommand::PushClipLayer(ClipCommand {
-                fill: Fill::NonZero,
-                transform: cmd.transform,
-                clip: geometry.area,
-            }),
-            fill,
-            RenderCommand::PopLayer,
-        ]
+    let clip = geometry.needs_clip();
+    if clip {
+        out.push(RenderCommand::PushClipLayer(ClipCommand {
+            fill: Fill::NonZero,
+            transform: cmd.transform,
+            clip: geometry.area,
+        }));
+    }
+    if cache.images.contains_key(&key) {
+        out.push(image_fill(cache.image(key, || unreachable!()), area));
     } else {
-        vec![fill]
-    })
+        let image = compact_shadow(&shape, area, w, h, sigma, inset, color, cache);
+        if (image.width as usize, image.height as usize) == (w, h) {
+            out.push(image_fill(image, area));
+        } else if w * h >= 65536 && image.data.len() <= w * h * 2 {
+            quadrants(&image, area, cache, &mut |tile| out.push(tile));
+        } else {
+            out.push(image_fill(cache.image(key, || stretch(&image, w, h)), area));
+        }
+    }
+    if clip {
+        out.push(RenderCommand::PopLayer);
+    }
+    Some(())
 }
 
 /// Gaussian blur of a coverage mask, zero outside, three box blurs per axis.
-pub(crate) fn blur_mask(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+fn blur_owned(mut buf: Vec<f32>, w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let d =
         ((sigma as f64) * 3.0 * (2.0 * std::f64::consts::PI).sqrt() / 4.0 + 0.5).floor() as usize;
     if d <= 1 {
-        return src.to_vec();
+        return buf;
     }
     let boxes = box_sizes(d);
-    let mut buf = src.to_vec();
     let mut tmp = vec![0f32; w * h];
     for horizontal in [true, false] {
         for &(size, left) in &boxes {
@@ -1355,16 +1602,38 @@ pub struct Frame {
 /// Draw `scene` into `cache.pixels()`, redrawing only the tiles whose content
 /// differs from the last frame.
 pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> Frame {
+    draw_recorded(width, height, cache, |recording| {
+        recording.commands.extend_from_slice(&scene.commands)
+    })
+}
+
+/// Surface owns the recording, so paths, gradients and glyph lists can move
+/// through the compositor. Keep both outer allocations for normal menu pages.
+pub(crate) fn draw_recorded(
+    width: u32,
+    height: u32,
+    cache: &mut Cache,
+    record: impl FnOnce(&mut Scene),
+) -> Frame {
+    const KEEP_COMMANDS: usize = 8192;
+    let mut out = std::mem::take(&mut cache.scratch);
+    let mut scene = Scene {
+        commands: std::mem::take(&mut out.commands),
+        ..Scene::default()
+    };
+    record(&mut scene);
     cache.next_frame();
     let timing = std::env::var_os("CYCLES_UI_TIMING").is_some();
     let started = std::time::Instant::now();
-    let mut commands = Vec::with_capacity(scene.commands.len());
-    for cmd in &scene.commands {
-        match cmd {
-            RenderCommand::BoxShadow(shadow) => match shadow_commands(shadow, cache) {
-                Some(replacement) => commands.extend(replacement),
-                None => commands.push(cmd.clone()),
-            },
+    let mut commands = std::mem::take(&mut cache.prepared);
+    commands.reserve(scene.commands.len());
+    for cmd in scene.commands.drain(..) {
+        match &cmd {
+            RenderCommand::BoxShadow(shadow) => {
+                if shadow_commands(shadow, cache, &mut commands).is_none() {
+                    commands.push(cmd);
+                }
+            }
             RenderCommand::GlyphRun(run) => {
                 let text = cache.text.get_or_insert_with(|| {
                     (std::env::var("CYCLES_UI_TEXT").as_deref() != Ok("off"))
@@ -1373,22 +1642,25 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
                 });
                 let drawn = cache
                     .runs
-                    .entry(hash_command(cmd))
+                    .entry(hash_command(&cmd))
                     .or_insert_with(|| (text.as_mut().and_then(|t| t.run(run)), 0));
                 drawn.1 = cache.frame;
-                commands.push(drawn.0.clone().unwrap_or_else(|| cmd.clone()));
+                commands.push(drawn.0.clone().unwrap_or(cmd));
             }
-            _ => commands.push(cmd.clone()),
+            _ => commands.push(cmd),
         }
     }
     let shadows_done = started.elapsed();
-    let commands = expand_filters(commands, width, height, cache);
+    expand_filters(&mut commands, &mut scene.commands, width, height, cache);
     let filters_done = started.elapsed();
 
     let surface = Rect::new(0.0, 0.0, width as f64, height as f64);
-    let mut out = Marked::new(surface);
+    out.commands = scene.commands;
+    out.commands.reserve(commands.len());
+    out.marks.reserve(commands.len());
+    out.open.push(surface);
     let mut backdrops = Vec::new();
-    for cmd in commands {
+    for cmd in commands.drain(..) {
         let layer = match cmd {
             RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some() => layer,
             cmd => {
@@ -1424,19 +1696,18 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
                 .into_iter()
                 .for_each(|v| key.f(v));
             let (w, h) = (bounds.width() as usize, bounds.height() as usize);
-            if !cache.images.contains_key(&key.0) {
+            let made = if !cache.images.contains_key(&key.0) {
                 // On the raster threads, in bands; they let go of the scene
                 // before they answer.
                 let scene = Arc::new(std::mem::replace(&mut out, Marked::new(surface)));
                 let pool = cache.pool.get_or_insert_with(Pool::new);
                 let under = pool.whole(&scene, bounds);
                 out = Arc::try_unwrap(scene).unwrap_or_else(|kept| (*kept).clone());
-                cache.images.insert(
-                    key.0,
-                    (image_data(gaussian_mirror(&under, w, h, sigma), w, h), 0),
-                );
-            }
-            let image = cache.image(key.0, || unreachable!());
+                Some(backdrop_image(blur_backdrop(under, w, h, sigma), w, h))
+            } else {
+                None
+            };
+            let image = cache.image(key.0, || made.unwrap());
             out.push(RenderCommand::PushLayer(LayerCommand {
                 fill: layer.fill,
                 blend: BlendMode::new(Mix::Normal, Compose::Copy),
@@ -1446,7 +1717,11 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
                 filter: None,
                 backdrop_filter: None,
             }));
-            out.push(image_fill(image, bounds));
+            if (image.width as usize, image.height as usize) == (w, h) {
+                out.push(image_fill(image, bounds));
+            } else {
+                quadrants(&image, bounds, cache, &mut |tile| out.push(tile));
+            }
             out.push(RenderCommand::PopLayer);
         }
         let mut plain = layer;
@@ -1463,6 +1738,9 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
             RenderCommand::PushLayer(plain)
         });
     }
+    if commands.capacity() <= KEEP_COMMANDS {
+        cache.prepared = commands;
+    }
     let backdrops_done = started.elapsed();
 
     // Tiles whose content differs from the last frame.
@@ -1470,7 +1748,9 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
         (width as usize).div_ceil(TILE),
         (height as usize).div_ceil(TILE),
     );
-    let mut tiles = vec![Hash64::new(51); columns * rows];
+    let mut tiles = std::mem::take(&mut cache.next_tiles);
+    tiles.clear();
+    tiles.resize(columns * rows, Hash64::new(51));
     for m in &out.marks {
         if m.bounds.width() <= 0.0 || m.bounds.height() <= 0.0 {
             continue;
@@ -1482,41 +1762,52 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
             }
         }
     }
-    let tiles: Vec<u64> = tiles.into_iter().map(|h| h.0).collect();
     let fresh = cache.size != (width, height);
-    let marks: Vec<u64> = out.marks.iter().map(|m| m.hash).collect();
     let lone = if fresh {
         None
     } else {
-        lone_picture(&out, &cache.marks, &marks)
+        lone_picture(&out, &cache.marks)
     };
-    cache.marks = marks;
-    if let Some(at) = lone
-        && let Some(area) = draw_picture(&out, at, surface, cache)
-    {
-        cache.tiles = tiles;
-        if timing {
-            eprintln!("timing: a picture alone, {:?}", started.elapsed());
-        }
-        return Frame {
-            dirty: vec![area],
-            backdrops,
-        };
+    let picture = lone.and_then(|at| draw_picture(&out, at, surface, cache));
+    let previous_ink = cache.ink;
+    cache.ink = out.ink.unwrap_or(Rect::ZERO);
+    if out.ink.is_none() && previous_ink != Rect::ZERO {
+        // Live may sleep on this blank frame. The previous fade's last
+        // one-off textures would otherwise survive until the next opening.
+        cache.images.retain(|_, item| !item.transient());
+        cache.split = None;
+        cache.still = 0;
     }
     if fresh {
         cache.size = (width, height);
         cache.pixels = vec![0; (width * height * 4) as usize];
     }
-    let changed = |x: usize, y: usize| {
-        fresh || cache.tiles.get(y * columns + x) != Some(&tiles[y * columns + x])
+    let dirty = if let Some(area) = picture {
+        vec![area]
+    } else {
+        let changed = |x: usize, y: usize| {
+            fresh || cache.tiles.get(y * columns + x) != Some(&tiles[y * columns + x])
+        };
+        dirty_areas(columns, rows, changed, surface)
     };
-    let dirty = dirty_areas(columns, rows, changed, surface);
-    cache.tiles = tiles;
-
-    if !dirty.is_empty() {
-        let out = Arc::new(out);
+    cache.next_tiles = std::mem::replace(&mut cache.tiles, tiles);
+    if picture.is_none() && !dirty.is_empty() {
+        let drawing = Arc::new(out);
         let pool = cache.pool.get_or_insert_with(Pool::new);
-        for (area, pixels) in pool.raster(&out, dirty.clone()) {
+        // Keep the original band grid and omit only whole empty bands. The
+        // last frame may still contain pixels there, e.g. after a window drag.
+        let mut visible = Vec::with_capacity(dirty.len());
+        for &area in &dirty {
+            if touches(cache.ink, area) {
+                visible.push(area);
+            } else if !fresh && touches(previous_ink, area) {
+                let (x, w) = (area.x0 as usize, area.width() as usize * 4);
+                for y in area.y0 as usize..area.y1 as usize {
+                    cache.pixels[(y * width as usize + x) * 4..][..w].fill(0);
+                }
+            }
+        }
+        for (area, pixels) in pool.raster(&drawing, visible.into_iter()) {
             let (x, y, w) = (
                 area.x0 as usize,
                 area.y0 as usize,
@@ -1528,6 +1819,22 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
             }
             pool.recycle(pixels);
         }
+        // Workers release the scene before sending their result. If one still
+        // has it, discard this reuse opportunity and start fresh next time.
+        out = Arc::try_unwrap(drawing).unwrap_or_default();
+    }
+    std::mem::swap(&mut out.marks, &mut cache.marks);
+    if out.commands.capacity() <= KEEP_COMMANDS && out.marks.capacity() <= KEEP_COMMANDS {
+        out.commands.clear();
+        out.marks.clear();
+        out.open.clear();
+        out.alphas.clear();
+        out.ink = None;
+        cache.scratch = out;
+    }
+    if timing && picture.is_some() {
+        eprintln!("timing: a picture alone, {:?}", started.elapsed());
+        return Frame { dirty, backdrops };
     }
     if timing {
         let end = started.elapsed();
@@ -1544,20 +1851,21 @@ pub fn rasterize(scene: &Scene, width: u32, height: u32, cache: &mut Cache) -> F
 
 /// The command that is all that differs from the last frame, if it draws a
 /// picture.
-fn lone_picture(scene: &Marked, before: &[u64], now: &[u64]) -> Option<usize> {
-    if before.len() != now.len() {
+fn lone_picture(scene: &Marked, before: &[Mark]) -> Option<usize> {
+    if before.len() != scene.marks.len() {
         return None;
     }
     let mut changed = before
         .iter()
-        .zip(now)
+        .zip(&scene.marks)
         .enumerate()
-        .filter(|(_, (a, b))| a != b)
+        .filter(|(_, (a, b))| a.hash != b.hash)
         .map(|(i, _)| i);
     let at = changed.next()?;
     let picture =
         matches!(&scene.commands[at], RenderCommand::Fill(f) if matches!(f.brush, Paint::Image(_)));
-    (picture && changed.next().is_none()).then_some(at)
+    (picture && before[at].bounds == scene.marks[at].bounds && changed.next().is_none())
+        .then_some(at)
 }
 
 /// Put the frame together around the picture `at` alone; None: draw it the
@@ -1705,41 +2013,114 @@ fn dirty_areas(
 /// Gaussian blur of premultiplied RGBA with mirrored edges, as three box blurs
 /// per axis (the SVG / Skia approximation).
 pub fn gaussian_mirror(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
-    // Nothing there, nothing to blur.
-    if src.iter().all(|&v| v == 0) {
-        return src.to_vec();
+    blur_backdrop(src.to_vec(), w, h, sigma)
+}
+
+fn all_zero(src: &[u8]) -> bool {
+    let (blocks, tail) = src.as_chunks::<64>();
+    blocks.iter().all(|b| b == &[0; 64]) && tail.iter().all(|&v| v == 0)
+}
+
+/// When the window sits directly over the host frame, only its rounded corners
+/// can see its own shadow through the glass. Check the actual blurred bytes
+/// before replacing the empty cross by one transparent row and column.
+fn backdrop_image(pixels: Vec<u8>, w: usize, h: usize) -> ImageData {
+    const SIDE: usize = 64;
+    const SIZE: usize = SIDE * 2 + 1;
+    let pitch = w * 4;
+    let edge = SIDE * pitch;
+    if w >= 2 * SIZE && h >= 2 * SIZE && all_zero(&pixels[edge..pixels.len() - edge]) {
+        let rows = pixels[..edge]
+            .chunks_exact(pitch)
+            .chain(pixels[pixels.len() - edge..].chunks_exact(pitch));
+        if rows
+            .clone()
+            .all(|row| all_zero(&row[SIDE * 4..pitch - SIDE * 4]))
+        {
+            let mut corners = vec![0; SIZE * SIZE * 4];
+            for (y, row) in rows.enumerate() {
+                let start = (y + usize::from(y >= SIDE)) * SIZE * 4;
+                let dst = &mut corners[start..][..SIZE * 4];
+                dst[..SIDE * 4].copy_from_slice(&row[..SIDE * 4]);
+                dst[(SIDE + 1) * 4..].copy_from_slice(&row[pitch - SIDE * 4..]);
+            }
+            return image_data(corners, SIZE, SIZE);
+        }
     }
-    // A wide blur has no detail to lose: done on a smaller picture.
+    image_data(pixels, w, h)
+}
+
+/// Reuse the image of the layers behind the glass for the filtered result.
+fn blur_backdrop(mut pixels: Vec<u8>, w: usize, h: usize, sigma: f32) -> Vec<u8> {
+    // Nothing there, nothing to blur.
+    if all_zero(&pixels) {
+        return pixels;
+    }
     let by = ((sigma / 4.0) as usize).min(4);
     if by >= 2 && w >= 8 * by && h >= 8 * by {
-        return smaller_blur(src, w, h, sigma, by);
+        smaller_blur(&mut pixels, w, h, sigma, by);
+    } else {
+        blur_mirrored(&mut pixels, w, h, sigma);
     }
-    blur_mirrored(src, w, h, sigma)
+    pixels
+}
+
+/// Average full blocks without edge tests. At the two short edges the
+/// final pixel counts again, with the same integer rounding as a full block.
+fn shrink<const N: usize>(src: &[u8], w: usize, small: &mut [u8]) {
+    let count = (N * N) as u32;
+    let avg = |sum: [u32; 4]| sum.map(|v| ((v + count / 2) / count) as u8);
+    for (rows, out) in src
+        .chunks(w * 4 * N)
+        .zip(small.chunks_exact_mut(w.div_ceil(N) * 4))
+    {
+        // Most of the window's backdrop between the shadow edges is clear.
+        if all_zero(rows) {
+            continue;
+        }
+        let rows = rows.as_chunks::<4>().0;
+        let lines: [_; N] = std::array::from_fn(|j| &rows[(j * w).min(rows.len() - w)..][..w]);
+        let out = out.as_chunks_mut::<4>().0;
+        for (x, pixel) in out[..w / N].iter_mut().enumerate() {
+            let mut sum = [0; 4];
+            for line in lines {
+                for p in &line[x * N..][..N] {
+                    for c in 0..4 {
+                        sum[c] += p[c] as u32;
+                    }
+                }
+            }
+            *pixel = avg(sum);
+        }
+        if !w.is_multiple_of(N) {
+            let mut sum = [0; 4];
+            for line in lines {
+                for dx in 0..N {
+                    let p = line[(w / N * N + dx).min(w - 1)];
+                    for c in 0..4 {
+                        sum[c] += p[c] as u32;
+                    }
+                }
+            }
+            out[w / N] = avg(sum);
+        }
+    }
 }
 
 /// [`blur_mirrored`] at 1 / `by` of the size.
-fn smaller_blur(src: &[u8], w: usize, h: usize, sigma: f32, by: usize) -> Vec<u8> {
+fn smaller_blur(pixels: &mut [u8], w: usize, h: usize, sigma: f32, by: usize) {
     let (sw, sh) = (w.div_ceil(by), h.div_ceil(by));
     let mut small = vec![0u8; sw * sh * 4];
-    for y in 0..sh {
-        for x in 0..sw {
-            let mut sum = [0u32; 4];
-            // Past the edge its last pixel counts again.
-            for j in 0..by {
-                let row = (y * by + j).min(h - 1) * w;
-                for i in 0..by {
-                    let p = (row + (x * by + i).min(w - 1)) * 4;
-                    (0..4).for_each(|c| sum[c] += src[p + c] as u32);
-                }
-            }
-            let n = (by * by) as u32;
-            (0..4).for_each(|c| small[(y * sw + x) * 4 + c] = ((sum[c] + n / 2) / n) as u8);
-        }
+    match by {
+        2 => shrink::<2>(pixels, w, &mut small),
+        3 => shrink::<3>(pixels, w, &mut small),
+        4 => shrink::<4>(pixels, w, &mut small),
+        _ => unreachable!(),
     }
     // Averaging and interpolating blur a little by themselves.
     let own = (by * by) as f32 / 4.0;
-    let small = blur_mirrored(
-        &small,
+    blur_mirrored(
+        &mut small,
         sw,
         sh,
         (sigma * sigma - own).max(1.0).sqrt() / by as f32,
@@ -1755,34 +2136,71 @@ fn smaller_blur(src: &[u8], w: usize, h: usize, sigma: f32, by: usize) -> Vec<u8
         )
     };
     let columns: Vec<_> = (0..w).map(|x| between(x, sw)).collect();
-    let mut out = vec![0u8; w * h * 4];
-    let mut line = vec![0u32; sw * 4];
-    for (y, out) in out.chunks_exact_mut(w * 4).enumerate() {
+    let mut line = vec![[0u32; 4]; sw];
+    for (y, out) in pixels.chunks_exact_mut(w * 4).enumerate() {
         let (a, b, k) = between(y, sh);
         let (a, b) = (
             &small[a * sw * 4..][..sw * 4],
             &small[b * sw * 4..][..sw * 4],
         );
-        for ((v, a), b) in line.iter_mut().zip(a).zip(b) {
+        if all_zero(a) && all_zero(b) {
+            out.fill(0);
+            continue;
+        }
+        for ((v, a), b) in line.as_flattened_mut().iter_mut().zip(a).zip(b) {
             *v = *a as u32 * (256 - k) + *b as u32 * k;
         }
         for (px, &(a, b, k)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            let (left, right) = (line[a], line[b]);
             for c in 0..4 {
-                px[c] =
-                    ((line[a * 4 + c] * (256 - k) + line[b * 4 + c] * k + (1 << 15)) >> 16) as u8;
+                px[c] = ((left[c] * (256 - k) + right[c] * k + (1 << 15)) >> 16) as u8;
             }
         }
     }
-    out
 }
 
-fn blur_mirrored(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
+fn blur_mirrored(pixels: &mut [u8], w: usize, h: usize, sigma: f32) {
     let d =
         ((sigma as f64) * 3.0 * (2.0 * std::f64::consts::PI).sqrt() / 4.0 + 0.5).floor() as usize;
     if d <= 1 {
-        return src.to_vec();
+        return;
     }
     let pad = d * 3 / 2 + 2;
+    // Inside the window the only content under the glass is usually the
+    // shadow at its rounded corners. Keep the complete three-box footprint
+    // on either side of one repeated row. In the omitted interval each
+    // running sum would add and subtract identical values, including in the
+    // second and third passes. The two edges still share the same sum.
+    let stride = w * 4;
+    if h > 4 * pad && w * h >= 8192 {
+        let row = |y: usize| &pixels[y * stride..][..stride];
+        let mid = h / 2;
+        let same = row(mid);
+        let mut top = mid;
+        let mut end = mid + 1;
+        while top > 0 && row(top - 1) == same {
+            top -= 1;
+        }
+        while end < h && row(end) == same {
+            end += 1;
+        }
+        if end - top > 2 * pad + 1 + h / 8 {
+            let first = (top + pad + 1) * stride;
+            let last = (end - pad) * stride;
+            let short = h * stride - (last - first);
+            pixels.copy_within(last.., first);
+            blur_rows(&mut pixels[..short], w, short / stride, d, pad);
+            pixels.copy_within(first..short, last);
+            for dest in (first..last).step_by(stride) {
+                pixels.copy_within(first - stride..first, dest);
+            }
+            return;
+        }
+    }
+    blur_rows(pixels, w, h, d, pad);
+}
+
+fn blur_rows(pixels: &mut [u8], w: usize, h: usize, d: usize, pad: usize) {
     let (pw, ph) = (w + 2 * pad, h + 2 * pad);
     let mirror = |i: isize, n: usize| -> usize {
         let n = n as isize;
@@ -1790,27 +2208,20 @@ fn blur_mirrored(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
         let m = i.rem_euclid(period);
         (if m < n { m } else { period - 1 - m }) as usize
     };
-    let mut buf: Vec<f32> = vec![0.0; pw * ph * 4];
-    for py in 0..ph {
+    let columns: Vec<_> = (0..pw)
+        .map(|px| mirror(px as isize - pad as isize, w))
+        .collect();
+    let mut buf = vec![0.0f32; pw * ph * 4];
+    for (py, row) in buf.chunks_exact_mut(pw * 4).enumerate() {
         let sy = mirror(py as isize - pad as isize, h);
-        for px in 0..pw {
-            let sx = mirror(px as isize - pad as isize, w);
-            let s = (sy * w + sx) * 4;
-            let t = (py * pw + px) * 4;
-            for c in 0..4 {
-                buf[t + c] = src[s + c] as f32;
-            }
+        let src = pixels[sy * w * 4..][..w * 4].as_chunks::<4>().0;
+        for (dst, &x) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            *dst = src[x].map(f32::from);
         }
     }
     // Box sizes and offsets: odd d -> three centred boxes of d;
     // even d -> d shifted left, d shifted right, d+1 centred.
-    let boxes: [(usize, isize); 3] = if d % 2 == 1 {
-        let r = (d / 2) as isize;
-        [(d, r), (d, r), (d, r)]
-    } else {
-        let r = (d / 2) as isize;
-        [(d, r), (d, r - 1), (d + 1, r)]
-    };
+    let boxes = box_sizes(d);
     let mut tmp = vec![0.0f32; pw * ph * 4];
     for &(size, left) in &boxes {
         box_pass(&buf, &mut tmp, pw, ph, size, left, true);
@@ -1820,17 +2231,12 @@ fn blur_mirrored(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
         box_pass(&buf, &mut tmp, pw, ph, size, left, false);
         std::mem::swap(&mut buf, &mut tmp);
     }
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let s = ((y + pad) * pw + x + pad) * 4;
-            let t = (y * w + x) * 4;
-            for c in 0..4 {
-                out[t + c] = buf[s + c].round().clamp(0.0, 255.0) as u8;
-            }
+    for (y, dst) in pixels.chunks_exact_mut(w * 4).enumerate() {
+        let src = &buf[((y + pad) * pw + pad) * 4..][..w * 4];
+        for (out, &v) in dst.iter_mut().zip(src) {
+            *out = rounded_channel(v);
         }
     }
-    out
 }
 
 /// One box blur pass: out[i] = mean(src[i-left .. i-left+size)), clamped at the
@@ -1882,6 +2288,733 @@ fn box_pass(
         for (((out, sum), add), sub) in out.iter_mut().zip(&mut sum).zip(add).zip(sub) {
             *out = *sum * inv;
             *sum += add - sub;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyrender::PaintScene;
+    use peniko::Color;
+
+    /// Boxes with a blurred panel over them; `at` moves one box.
+    fn scene(at: f64) -> Scene {
+        let mut s = Scene::new();
+        let aa = AntiAliasing::default();
+        for i in 0..12 {
+            let x = i as f64 * 37.0;
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(i * 20, 90, 200, 255),
+                None,
+                &Rect::new(x, 20.0, x + 25.5, 300.0),
+                aa,
+            );
+        }
+        s.fill(
+            Fill::NonZero,
+            Affine::translate((at, 40.3)),
+            Color::from_rgba8(250, 60, 20, 180),
+            None,
+            &Rect::new(0.0, 0.0, 60.0, 60.0),
+            aa,
+        );
+        let blur = Arc::new(Filter::single(
+            FilterEffect::blur(6.0),
+            Rect::new(200.0, 80.0, 420.0, 260.0),
+        ));
+        s.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            1.0,
+            Affine::IDENTITY,
+            &Rect::new(200.0, 80.0, 420.0, 260.0).to_rounded_rect(14.0),
+            None,
+            Some(blur),
+        );
+        s.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 90),
+            None,
+            &Rect::new(200.0, 80.0, 420.0, 260.0),
+            aa,
+        );
+        s.pop_layer();
+        s
+    }
+
+    #[test]
+    fn a_partial_redraw_equals_a_full_one() {
+        let (w, h) = (450, 330);
+        let mut kept = Cache::default();
+        for at in [10.0, 10.5, 90.0, 210.0, 300.25, 300.25, 10.0] {
+            let frame = rasterize(&scene(at), w, h, &mut kept);
+            let mut fresh = Cache::default();
+            rasterize(&scene(at), w, h, &mut fresh);
+            let worst = kept
+                .pixels()
+                .iter()
+                .zip(fresh.pixels())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            // One level of rounding: the areas are split differently.
+            assert!(worst <= 1, "{worst} at {at}");
+            assert_eq!(frame.backdrops.len(), 1);
+            assert_eq!(frame.backdrops[0].radius.round(), 14.0);
+        }
+        assert!(rasterize(&scene(10.0), w, h, &mut kept).dirty.is_empty());
+    }
+
+    #[test]
+    fn recorded_commands_are_reused_without_retaining_the_picture() {
+        let mut cache = Cache::default();
+        let mut addresses = None;
+        for i in 0..8 {
+            let frame = draw_recorded(128, 96, &mut cache, |s| {
+                assert!(s.commands.is_empty());
+                for x in 0..16 {
+                    let rect = Rect::new(x as f64 * 8., 0., x as f64 * 8. + 8., 96.);
+                    s.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(x, i / 2, 25, 255),
+                        None,
+                        &rect,
+                        AntiAliasing::Enabled,
+                    );
+                }
+            });
+            let ptrs = (cache.scratch.commands.as_ptr(), cache.prepared.as_ptr());
+            assert_eq!(frame.dirty.is_empty(), i % 2 == 1);
+            assert!(cache.scratch.commands.is_empty() && cache.prepared.is_empty());
+            assert_eq!(*addresses.get_or_insert(ptrs), ptrs);
+            assert_eq!(&cache.pixels()[0..4], &[0, i / 2, 25, 255]);
+        }
+    }
+
+    #[test]
+    fn nested_filters_keep_clips_and_sibling_commands() {
+        let mut scene = Scene::new();
+        let area = Rect::new(0., 0., 96., 96.);
+        let filter = || Some(Arc::new(Filter::single(FilterEffect::blur(1.0), area)));
+        let paint = |s: &mut Scene, x: f64, red| {
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(red, 70, 40, 255),
+                None,
+                &Rect::new(x, 20., x + 20., 60.),
+                AntiAliasing::Enabled,
+            )
+        };
+        paint(&mut scene, 0., 25);
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            1.,
+            Affine::IDENTITY,
+            &area,
+            filter(),
+            None,
+        );
+        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &area);
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            1.,
+            Affine::IDENTITY,
+            &area,
+            filter(),
+            None,
+        );
+        paint(&mut scene, 30., 180);
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.pop_layer();
+        paint(&mut scene, 70., 215);
+        let mut cache = Cache::default();
+        let original = scene.clone();
+        assert!(!rasterize(&scene, 96, 96, &mut cache).dirty.is_empty());
+        for (x, red) in [(10, 25), (40, 180), (80, 215)] {
+            let pos = (96 * 40 + x) * 4;
+            assert_eq!(&cache.pixels()[pos..pos + 4], &[red, 70, 40, 255]);
+        }
+        assert_eq!(scene, original);
+        assert!(rasterize(&scene, 96, 96, &mut cache).dirty.is_empty());
+        assert_eq!(cache.images.len(), 2);
+    }
+
+    #[test]
+    fn cached_draws_distinguish_sampler_stroke_and_edge_changes() {
+        let image = image_data(vec![40; 4 * 4 * 4], 4, 4);
+        let base = image_fill(image, Rect::new(2., 4., 6., 8.));
+        let key = hash_command(&base);
+        for i in 0..7 {
+            let mut cmd = base.clone();
+            let RenderCommand::Fill(fill) = &mut cmd else {
+                unreachable!()
+            };
+            let Paint::Image(img) = &mut fill.brush else {
+                unreachable!()
+            };
+            match i {
+                0 => img.sampler.alpha = 0.75,
+                1 => img.sampler.x_extend = peniko::Extend::Repeat,
+                2 => img.sampler.y_extend = peniko::Extend::Repeat,
+                3 => img.sampler.quality = peniko::ImageQuality::Low,
+                4 => img.image.alpha_type = ImageAlphaType::Alpha,
+                5 => img.image.format = ImageFormat::Bgra8,
+                _ => fill.anti_aliasing = AntiAliasing::Disabled,
+            }
+            assert_ne!(hash_command(&cmd), key, "image property {i}");
+        }
+        let hash = |style: &kurbo::Stroke| {
+            let mut h = Hash64::new(15);
+            h.stroke(style);
+            h.0
+        };
+        let mut stroke = kurbo::Stroke::new(2.);
+        let old = hash(&stroke);
+        stroke.dash_pattern.extend([1., 2.]);
+        assert_ne!(hash(&stroke), old);
+        let dashed = hash(&stroke);
+        stroke.dash_offset = 1.;
+        assert_ne!(hash(&stroke), dashed);
+    }
+
+    #[test]
+    fn byte_rounding_includes_values_adjacent_to_half_steps() {
+        let check = |v: f32| {
+            assert_eq!(
+                rounded_channel(v),
+                v.round().clamp(0., 255.) as u8,
+                "value {v:?}"
+            )
+        };
+        for i in 0..=255 {
+            let mid = i as f32 + 0.5;
+            for v in [mid.next_down(), mid, mid.next_up(), -mid] {
+                check(v);
+            }
+        }
+        for v in [0., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            check(v);
+        }
+    }
+
+    #[test]
+    fn reduced_backdrops_repeat_short_edges_and_keep_clear_rows() {
+        let mut seed = 420u32;
+        for n in 2..=4 {
+            for w in 8 * n..=9 * n {
+                for h in 8 * n..=9 * n {
+                    let mut pixels = vec![0u8; w * h * 4];
+                    for (i, v) in pixels.iter_mut().enumerate() {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if !(2 * n..6 * n).contains(&(i / (4 * w))) {
+                            *v = (seed >> 24) as u8;
+                        }
+                    }
+                    let (sw, sh) = (w.div_ceil(n), h.div_ceil(n));
+                    let mut small = vec![0u8; sw * sh * 4];
+                    match n {
+                        2 => shrink::<2>(&pixels, w, &mut small),
+                        3 => shrink::<3>(&pixels, w, &mut small),
+                        _ => shrink::<4>(&pixels, w, &mut small),
+                    }
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let mut sum = [0usize; 4];
+                            for j in 0..n {
+                                for i in 0..n {
+                                    let at =
+                                        ((y * n + j).min(h - 1) * w + (x * n + i).min(w - 1)) * 4;
+                                    for c in 0..4 {
+                                        sum[c] += pixels[at + c] as usize;
+                                    }
+                                }
+                            }
+                            let expected = sum.map(|v| ((v + n * n / 2) / (n * n)) as u8);
+                            assert_eq!(&small[(y * sw + x) * 4..][..4], &expected);
+                        }
+                    }
+                    let input = pixels.as_ptr();
+                    let blurred = blur_backdrop(pixels, w, h, 4.0 * n as f32);
+                    assert_eq!(blurred.as_ptr(), input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_backdrop_rows_match_the_full_six_passes() {
+        let (w, h) = (101, 193);
+        let mut seed = 41_u32;
+        for d in [2, 3, 8, 9, 14, 23] {
+            let sigma = (d as f64 * 4.0 / (3.0 * (2.0 * std::f64::consts::PI).sqrt())) as f32;
+            for (top, end, clear) in [
+                (0, h, false),
+                (0, 144, true),
+                (50, h, false),
+                (35, 162, true),
+                (7, 139, false),
+                (72, 131, false),
+            ] {
+                let mut pixels = vec![0_u8; w * h * 4];
+                for (y, row) in pixels.chunks_exact_mut(w * 4).enumerate() {
+                    if (top..end).contains(&y) {
+                        if !clear {
+                            for (i, c) in row.iter_mut().enumerate() {
+                                *c = (i * 97) as u8;
+                            }
+                        }
+                    } else {
+                        for c in row {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            *c = (seed >> 24) as u8;
+                        }
+                    }
+                }
+                let mut expected = pixels.clone();
+                blur_rows(&mut expected, w, h, d, d * 3 / 2 + 2);
+                blur_mirrored(&mut pixels, w, h, sigma);
+                assert!(
+                    pixels == expected,
+                    "d={d}, repeated={top}..{end}, clear={clear}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fading_shadows_reuse_coverage_only_for_matching_geometry() {
+        let mut cache = Cache::default();
+        let area = Rect::new(0., 0., 600., 490.);
+        let mut shape =
+            NonUniformRoundedRect::new(Rect::new(66.25, 66.5, 533.75, 423.5), Default::default());
+        let mut reused = None;
+        for (x, alpha, sigma, inset) in [
+            (66.25, 115, 22., false),
+            (66.25, 70, 22., false),
+            (66.5, 15, 22., true),
+            (66.5, 55, 22.25, false),
+        ] {
+            shape.rect.x0 = x;
+            let color = Color::from_rgba8(20, 50, 90, alpha)
+                .premultiply()
+                .to_rgba8();
+            let got = compact_shadow(&shape, area, 600, 490, sigma, inset, color, &mut cache);
+            let expected = compact_shadow(
+                &shape,
+                area,
+                600,
+                490,
+                sigma,
+                inset,
+                color,
+                &mut Cache::default(),
+            );
+            assert!(got.data.data() == expected.data.data());
+            let mask = cache.shadow.as_ref().unwrap();
+            assert_eq!(mask.shape.rect.x0, x);
+            assert_eq!(mask.sigma, sigma);
+            if x == 66.25 {
+                let address = mask.coverage.as_ptr();
+                assert_eq!(*reused.get_or_insert(address), address);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fade_releases_large_one_off_images_but_keeps_steady_ones() {
+        let mut cache = Cache::default();
+        let image = || image_data(vec![1; 256 * 256 * 4], 256, 256);
+        cache.next_frame();
+        let steady = cache.image(1, image);
+        cache.image(2, || image_data(vec![8; 100], 5, 5));
+        cache.next_frame();
+        assert_eq!(cache.image(1, || unreachable!()), steady);
+        for i in 0..15 {
+            cache.next_frame();
+            let key = 100 + i;
+            let transient = cache.image(key, image);
+            assert_eq!(cache.image(key, || unreachable!()), transient);
+            assert!(cache.images.len() <= 4);
+        }
+        assert_eq!(cache.image(1, || unreachable!()), steady);
+        assert_eq!(cache.image(2, || unreachable!()).width, 5);
+        for _ in 0..31 {
+            cache.next_frame();
+        }
+        assert!(cache.images.is_empty());
+    }
+
+    #[test]
+    fn the_first_empty_frame_releases_the_fade_before_sleep() {
+        let mut cache = Cache::default();
+        let mut scene = Scene::new();
+        let make = || image_data(vec![90; 256 * 256 * 4], 256, 256);
+        let steady = cache.image(1, make);
+        scene
+            .commands
+            .push(image_fill(steady.clone(), Rect::new(0., 0., 256., 256.)));
+        rasterize(&scene, 256, 256, &mut cache);
+        assert_eq!(cache.image(1, || unreachable!()), steady);
+        cache.image(2, make);
+        cache.image(3, || image_data(vec![0; 16], 2, 2));
+        cache.split = Some(Split {
+            key: 42,
+            below: vec![],
+            above: vec![],
+        });
+        cache.still = 42;
+        let open = cache.pixels.clone();
+        assert!(open.iter().any(|&v| v != 0));
+        rasterize(&Scene::new(), 256, 256, &mut cache);
+        assert!(cache.pixels.iter().all(|&v| v == 0));
+        assert!(cache.split.is_none() && cache.still == 0);
+        assert!(!cache.images.contains_key(&2));
+        assert_eq!(cache.image(1, || unreachable!()), steady);
+        assert_eq!(cache.image(3, || unreachable!()).width, 2);
+        rasterize(&scene, 256, 256, &mut cache);
+        assert!(cache.pixels == open);
+    }
+
+    #[test]
+    fn sharp_shadow_bounds_include_the_transformed_rim_and_clear_the_old_one() {
+        use anyrender::BoxShadowKind::{Inset, Outset, OutsetUnclipped};
+        let mut cache = Cache::default();
+        let (w, h) = (600, 450);
+        let mut scene = Scene::new();
+        rasterize(&scene, w, h, &mut cache);
+        let mut prev = cache.pixels.clone();
+        for (i, kind) in [Outset, OutsetUnclipped, Inset, Outset]
+            .into_iter()
+            .enumerate()
+        {
+            let shift = i as f64 * 32.;
+            let radius = kurbo::Vec2::new(9., 7.);
+            let shape = NonUniformRoundedRect::new(
+                Rect::new(25., 35., 125., 135.),
+                anyrender::NonUniformRoundedRectRadii {
+                    top_left: radius,
+                    bottom_right: radius,
+                    ..Default::default()
+                },
+            );
+            let t = Affine::translate((160.25 + shift, 90.75)) * Affine::rotate(0.1);
+            scene.commands.clear();
+            scene.draw_box_shadow(
+                t,
+                &shape,
+                kurbo::Vec2::new(-10., 4.),
+                if i == 1 { -4. } else { 6. },
+                0.,
+                Color::from_rgba8(75, 96, 142, 170),
+                kind,
+            );
+            let frame = rasterize(&scene, w, h, &mut cache);
+            assert!(!frame.dirty.is_empty());
+            let [l, t, r, b] = cache.ink();
+            assert!(l > 0 && t > 0 && r < w && b < h);
+            for rect in frame.dirty {
+                for y in rect.y0 as usize..rect.y1 as usize {
+                    let a = (w as usize * y + rect.x0 as usize) * 4;
+                    let b = (w as usize * y + rect.x1 as usize) * 4;
+                    prev[a..b].copy_from_slice(&cache.pixels[a..b]);
+                }
+            }
+            assert!(prev == cache.pixels);
+            let mut fresh = Cache::default();
+            rasterize(&scene, w, h, &mut fresh);
+            assert_eq!(prev, fresh.pixels());
+            let raw = raster(&scene, w, h);
+            assert!(
+                raw.chunks_exact(4).enumerate().all(|(at, px)| {
+                    px == [0; 4]
+                        || ((l..r).contains(&(at as u32 % w)) && (t..b).contains(&(at as u32 / w)))
+                }),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A picture that changes alone is put together from what is under and over
+    /// it: the same frame as drawn anew.
+    #[test]
+    fn a_lone_picture_equals_a_full_redraw() {
+        let (w, h) = (300u32, 260u32);
+        let aa = AntiAliasing::default();
+        let scene = |n: u8, x: f64| {
+            let mut s = Scene::new();
+            s.push_layer(
+                Fill::NonZero,
+                BlendMode::default(),
+                1.0,
+                Affine::IDENTITY,
+                &Rect::new(10.0, 10.0, 290.0, 250.0).to_rounded_rect(12.0),
+                None,
+                None,
+            );
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(20, 60, 90, 200),
+                None,
+                &Rect::new(0.0, 0.0, 300.0, 260.0),
+                aa,
+            );
+            let rgba: Vec<u8> = (0..120 * 100)
+                .flat_map(|i| {
+                    if i % 120 < 60 {
+                        [n, 40, 90, 255]
+                    } else {
+                        [n / 4, 10, 20, 60]
+                    }
+                })
+                .collect();
+            let image = image_data(rgba, 120, 100);
+            let at = Affine::translate((x, 30.0)) * Affine::scale_non_uniform(1.5, 1.25);
+            s.fill(
+                Fill::NonZero,
+                at,
+                Paint::Image(ImageBrush::new(image).as_ref()),
+                None,
+                &Rect::new(0.0, 0.0, 120.0, 100.0),
+                aa,
+            );
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(255, 255, 255, 120),
+                None,
+                &Rect::new(60.5, 50.5, 160.0, 90.0).to_rounded_rect(6.0),
+                aa,
+            );
+            s.pop_layer();
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(200, 30, 30, 255),
+                None,
+                &Rect::new(150.0, 100.0, 180.0, 120.0),
+                aa,
+            );
+            s
+        };
+        let mut kept = Cache::default();
+        // Moving away and back must also clear the old image, even if the
+        // original split is still cached and only one command changed.
+        for (n, x) in [
+            (10u8, 40.),
+            (60, 40.),
+            (110, 40.),
+            (160, 40.),
+            (210, 40.),
+            (30, 95.),
+            (55, 40.),
+        ] {
+            rasterize(&scene(n, x), w, h, &mut kept);
+            let mut fresh = Cache::default();
+            rasterize(&scene(n, x), w, h, &mut fresh);
+            let worst = kept
+                .pixels()
+                .iter()
+                .zip(fresh.pixels())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(worst <= 2, "{worst} at {n}");
+        }
+        assert!(kept.split.is_some(), "drawn the short way");
+    }
+
+    /// A shadow made by repeating its middle is the shadow.
+    #[test]
+    fn stretched_shadows() {
+        let color = Color::from_rgba8(10, 40, 90, 200).premultiply().to_rgba8();
+        for (inset, sigma) in [(false, 6.0), (true, 3.0), (false, 20.0)] {
+            let pad: f64 = if inset { 12.0 } else { 3.0 * sigma };
+            let r = kurbo::Vec2::new(14.0, 14.0);
+            let shape = NonUniformRoundedRect::new(
+                Rect::new(
+                    pad + 0.25,
+                    pad + 0.5,
+                    500.0 - pad + 0.25,
+                    400.0 - pad - 0.25,
+                ),
+                anyrender::NonUniformRoundedRectRadii {
+                    top_left: r,
+                    top_right: r,
+                    bottom_right: r,
+                    bottom_left: r,
+                },
+            );
+            let area = Rect::new(0.0, 0.0, 500.0, 400.0);
+            let whole = shadow_image(&shape, area, 500, 400, sigma, inset, color);
+            let compact = compact_shadow(
+                &shape,
+                area,
+                500,
+                400,
+                sigma,
+                inset,
+                color,
+                &mut Cache::default(),
+            );
+            let quick = stretch(&compact, 500, 400);
+            let worst = whole
+                .data
+                .data()
+                .iter()
+                .zip(quick.data.data())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(worst <= 1, "{worst}: inset {inset}, sigma {sigma}");
+        }
+    }
+
+    #[test]
+    fn padded_shadow_quadrants_repeat_only_the_centre_row_and_column() {
+        let mut cache = Cache::default();
+        for (cw, ch) in [(25, 16), (90, 81), (101, 100)] {
+            // Deliberately change every texel, including adjacent centre rows.
+            let src = image_data(
+                (0..cw * ch)
+                    .flat_map(|i| [i as u8, (i / cw) as u8, 41, 255])
+                    .collect(),
+                cw,
+                ch,
+            );
+            for (w, h) in [
+                (cw, 345),
+                (634, ch),
+                (641, 347),
+                (838, 406),
+                (cw + 1, ch + 1),
+            ] {
+                let area = Rect::new(-7., 8., w as f64 - 7., h as f64 + 8.);
+                let mut tiles = Vec::new();
+                quadrants(&src, area, &mut cache, &mut |tile| tiles.push(tile));
+                let whole = image_fill(stretch(&src, w, h), area);
+                for (x, y, width, height) in [
+                    (-7., 8., w as u32, h as u32),
+                    (187., 125., 227, 128),
+                    (0., 0., 192, 87),
+                ] {
+                    let a = raster_at(tiles.iter(), width, height, x, y);
+                    let b = raster_at(std::iter::once(&whole), width, height, x, y);
+                    let mismatch = a.iter().zip(&b).position(|(a, b)| a != b);
+                    assert!(
+                        mismatch.is_none(),
+                        "{cw}x{ch} to {w}x{h} at {x},{y}: {mismatch:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_backdrop_is_compact_only_when_the_entire_cross_is_clear() {
+        for (w, h) in [(640, 415), (345, 342), (258, 258)] {
+            let mut pixels = vec![0u8; w * h * 4];
+            for y in (0..64).chain(h - 64..h) {
+                for x in (0..64).chain(w - 64..w) {
+                    pixels[(y * w + x) * 4..][..4].copy_from_slice(&[x as u8, y as u8, 77, 255]);
+                }
+            }
+            let compact = backdrop_image(pixels.clone(), w, h);
+            assert_eq!((compact.width, compact.height), (129, 129));
+            assert!(stretch(&compact, w, h).data.data() == pixels);
+            for (x, y) in [
+                (64, 0),
+                (0, 64),
+                (w / 2, h / 2),
+                (w - 65, h - 1),
+                (w - 1, h - 65),
+            ] {
+                let i = (w * y + x) * 4 + 3;
+                pixels[i] = 1;
+                let full = backdrop_image(pixels.clone(), w, h);
+                assert!(full.data.data() == pixels);
+                pixels[i] = 0;
+            }
+        }
+    }
+
+    /// On a transparent surface, a blurred panel may not
+    /// change what is outside its rounded corners.
+    #[test]
+    fn a_backdrop_stays_inside_its_corners() {
+        let (w, h) = (300u32, 300u32);
+        let plain = |s: &mut Scene| {
+            let aa = AntiAliasing::default();
+            // The menu's page is an isolated layer.
+            s.push_layer(
+                Fill::NonZero,
+                BlendMode::default(),
+                0.9999999,
+                Affine::IDENTITY,
+                &Rect::new(0.0, 0.0, 300.0, 300.0),
+                None,
+                None,
+            );
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(8, 46, 80, 90),
+                None,
+                &Rect::new(0.0, 0.0, 300.0, 300.0),
+                aa,
+            );
+            s.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(255, 255, 255, 140),
+                None,
+                &Rect::new(52.0, 52.0, 248.0, 248.0).to_rounded_rect(48.0),
+                aa,
+            );
+        };
+        let mut before = Scene::new();
+        plain(&mut before);
+        before.pop_layer();
+        let mut after = Scene::new();
+        plain(&mut after);
+        let area = Rect::new(60.0, 60.0, 240.0, 240.0);
+        let blur = Arc::new(Filter::single(FilterEffect::blur(6.0), area));
+        after.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            1.0,
+            Affine::IDENTITY,
+            &area.to_rounded_rect(40.0),
+            None,
+            Some(blur),
+        );
+        after.pop_layer();
+        after.pop_layer();
+        let (mut a, mut b) = (Cache::default(), Cache::default());
+        rasterize(&before, w, h, &mut a);
+        rasterize(&after, w, h, &mut b);
+        let px = |c: &Cache, x: usize, y: usize| -> [u8; 4] {
+            std::array::from_fn(|i| c.pixels()[(y * w as usize + x) * 4 + i])
+        };
+        for at in [60, 63, 66, 69] {
+            assert_eq!(px(&a, at, at), px(&b, at, at), "corner {at}");
+        }
+        // On the edge and inside nothing is added or lost: the blur of an even area is that area.
+        for (x, y) in [(150, 150), (60, 150), (150, 239)] {
+            let (a, b) = (px(&a, x, y), px(&b, x, y));
+            assert!(
+                (0..4).all(|i| a[i].abs_diff(b[i]) <= 3),
+                "{x},{y}: {a:?} {b:?}"
+            );
         }
     }
 }

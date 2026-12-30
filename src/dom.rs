@@ -27,6 +27,17 @@ impl<'a> Dom<'a> {
     }
 
     pub fn q(&self, selector: &str) -> Option<NodeId> {
+        // The document maintains an index in tree order, including duplicate
+        // IDs. Leave compound, escaped and non-identifier selectors to Stylo.
+        if let Some(id) = selector.strip_prefix('#')
+            && id.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && let Some(node) = self.doc.get_element_by_id(id)
+        {
+            return Some(node);
+        }
         self.doc.query_selector(selector).ok().flatten()
     }
 
@@ -38,7 +49,8 @@ impl<'a> Dom<'a> {
     }
 
     pub fn q_in(&self, root: NodeId, selector: &str) -> Option<NodeId> {
-        self.qa_in(root, selector).into_iter().next()
+        self.doc.get_node(root)?;
+        self.doc.query_selector_in(root, selector).ok().flatten()
     }
 
     pub fn qa_in(&self, root: NodeId, selector: &str) -> Vec<NodeId> {
@@ -61,19 +73,20 @@ impl<'a> Dom<'a> {
         self.closest(id, selector) == Some(id)
     }
 
+    pub fn attr_ref(&self, id: NodeId, name: &str) -> Option<&str> {
+        self.doc.get_node(id)?.attr(LocalName::from(name))
+    }
+
     pub fn attr(&self, id: NodeId, name: &str) -> Option<String> {
-        self.doc
-            .get_node(id)?
-            .attr(LocalName::from(name))
-            .map(str::to_string)
+        self.attr_ref(id, name).map(str::to_string)
     }
 
     pub fn has_attr(&self, id: NodeId, name: &str) -> bool {
-        self.attr(id, name).is_some()
+        self.attr_ref(id, name).is_some()
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        if self.alive(id) && self.attr(id, name).as_deref() != Some(value) {
+        if self.alive(id) && self.attr_ref(id, name) != Some(value) {
             self.doc.mutate().set_attribute(id, qual(name), value);
         }
     }
@@ -158,7 +171,10 @@ impl<'a> Dom<'a> {
 
     /// `select.selectedIndex`.
     pub fn select_index(&self, select: NodeId) -> usize {
-        let options = self.options(select);
+        self.selected_index(&self.options(select))
+    }
+
+    fn selected_index(&self, options: &[NodeId]) -> usize {
         options
             .iter()
             .rposition(|&o| self.has_attr(o, "selected"))
@@ -173,8 +189,9 @@ impl<'a> Dom<'a> {
 
     /// `select.value`.
     pub fn select_value(&self, select: NodeId) -> String {
-        self.options(select)
-            .get(self.select_index(select))
+        let options = self.options(select);
+        options
+            .get(self.selected_index(&options))
             .map(|&o| self.option_value(o))
             .unwrap_or_default()
     }
@@ -235,7 +252,11 @@ impl<'a> Dom<'a> {
     pub fn set_range_value(&mut self, range: NodeId, v: f64) -> f64 {
         let v = self.sanitize_range(range, v);
         let (min, max, _) = self.range_params(range);
-        self.set_attr(range, "value", &v.to_string());
+        self.set_attr(
+            range,
+            "value",
+            &if v == 0.0 { "0".into() } else { v.to_string() },
+        );
         let frac = if max > min {
             (v - min) / (max - min)
         } else {
@@ -336,6 +357,10 @@ impl<'a> Dom<'a> {
 
     /// `el.scrollIntoView({block:'nearest'})`: every scrollable box around it.
     pub fn reveal(&mut self, id: NodeId) {
+        self.reveal_with_margin(id, 0.0);
+    }
+
+    pub fn reveal_with_margin(&mut self, id: NodeId, margin: f64) {
         self.flush();
         let mut node = self.parent(id);
         while let Some(pane) = node {
@@ -351,7 +376,8 @@ impl<'a> Dom<'a> {
             else {
                 continue;
             };
-            let (above, below) = (el.y - p.y, el.y + el.height - p.y - client);
+            let inset = margin.min(((client - el.height) / 2.0).max(0.0));
+            let (above, below) = (el.y - p.y - inset, el.y + el.height - p.y - client + inset);
             // As the browser: the smaller move that shows the near edge.
             let by = if above < 0.0 && below < 0.0 {
                 above.max(below)
@@ -391,7 +417,7 @@ impl<'a> Dom<'a> {
     }
 
     pub fn has_class(&self, id: NodeId, class: &str) -> bool {
-        self.attr(id, "class")
+        self.attr_ref(id, "class")
             .is_some_and(|c| c.split_ascii_whitespace().any(|x| x == class))
     }
 
@@ -400,18 +426,22 @@ impl<'a> Dom<'a> {
         if !self.alive(id) {
             return;
         }
-        let current = self.attr(id, "class").unwrap_or_default();
-        let mut list: Vec<&str> = current.split_ascii_whitespace().collect();
-        let has = list.contains(&class);
-        if has == on {
+        let current = self.attr_ref(id, "class").unwrap_or_default();
+        if current.split_ascii_whitespace().any(|x| x == class) == on {
             return;
         }
-        if on {
-            list.push(class);
-        } else {
-            list.retain(|c| *c != class);
+        let mut joined =
+            String::with_capacity(current.len() + if on { class.len() + 1 } else { 0 });
+        for token in current
+            .split_ascii_whitespace()
+            .filter(|&x| x != class)
+            .chain(on.then_some(class))
+        {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(token);
         }
-        let joined = list.join(" ");
         self.doc.mutate().set_attribute(id, qual("class"), &joined);
     }
 
@@ -443,7 +473,16 @@ impl<'a> Dom<'a> {
     }
 
     pub fn set_text(&mut self, id: NodeId, text: &str) {
-        if !self.alive(id) {
+        let Some(node) = self.doc.get_node(id) else {
+            return;
+        };
+        // Updating a plain label need not tear down and rebuild its subtree.
+        if let &[child] = &node.children[..]
+            && let Some(old) = self.doc.get_node(child).and_then(|n| n.text_data())
+        {
+            if old.content != text {
+                self.doc.mutate().set_node_text(child, text);
+            }
             return;
         }
         let mut m = self.doc.mutate();
@@ -557,9 +596,21 @@ impl<'a> Dom<'a> {
     }
 
     /// Show a picture (straight RGBA) in a `<canvas>`.
-    pub fn set_picture(&mut self, id: NodeId, width: u32, height: u32, rgba: Vec<u8>) {
-        let image = blitz_dom::node::RasterImageData::new(width, height, std::sync::Arc::new(rgba));
+    pub fn set_picture(
+        &mut self,
+        id: NodeId,
+        width: u32,
+        height: u32,
+        rgba: impl Into<std::sync::Arc<Vec<u8>>>,
+    ) {
+        let rgba: std::sync::Arc<Vec<u8>> = rgba.into();
+        let image = blitz_dom::node::RasterImageData::new(width, height, rgba);
         self.doc.set_canvas_picture(id, image);
+    }
+
+    /// Remove the previous image while a replacement for this canvas is pending.
+    pub fn clear_picture(&mut self, id: NodeId) {
+        self.doc.clear_canvas_picture(id);
     }
 
     /// Restyle and relayout now, at the current frame time (what reading
@@ -568,7 +619,7 @@ impl<'a> Dom<'a> {
         self.doc.resolve_at_frame_time();
     }
 
-    /// app.js `ping`: restart a class-driven animation.
+    /// Restart a class-driven animation.
     pub fn ping(&mut self, id: NodeId, class: &str) {
         self.remove_class(id, class);
         self.flush();
@@ -577,7 +628,7 @@ impl<'a> Dom<'a> {
 
     /// `getBoundingClientRect()`: the border box with the CSS transforms of
     /// the element and its ancestors applied (blitz's own rect has none),
-    /// mapped the way hit testing maps points. Device scale 1.
+    /// mapped the way hit testing maps points. Coordinates are in CSS pixels.
     pub fn rect(&self, id: NodeId) -> Option<blitz_dom::BoundingRect> {
         client_rect(self.doc, id)
     }

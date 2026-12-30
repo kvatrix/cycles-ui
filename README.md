@@ -4,13 +4,13 @@
 
 ## Запуск примера
 
-Нужны Rust stable с `x86_64-pc-windows-msvc` (от 1.96), Visual Studio Build Tools с C++ и Windows SDK, Python 3 для сборки Stylo. Проверено с Rust 1.100 и Python 3.11. При первом запуске Cargo скачает зависимости из crates.io.
+Нужны Rust stable с `x86_64-pc-windows-msvc` (от 1.96), Visual Studio Build Tools с C++ и Windows SDK, Python 3 для сборки Stylo. Проверено с Rust 1.100 и Python 3.12. При первом запуске Cargo скачает зависимости из crates.io. `build.rs` компилирует шейдеры через `d3dcompiler_47.dll` и встраивает их в библиотеку.
 
 ```powershell
 gh repo clone kvatrix/cycles-ui
 cd cycles-ui
 # Если python.exe отсутствует в PATH:
-# $env:PYTHON3 = (py -3.11 -c "import sys; print(sys.executable)")
+# $env:PYTHON3 = (py -3 -c "import sys; print(sys.executable)")
 cargo run --locked --example window
 ```
 
@@ -18,11 +18,9 @@ cargo run --locked --example window
 
 ## Подключение
 
-Доступ к приватному репозиторию нужен и для скачивания зависимости. Для Git с настроенным входом в GitHub можно включить `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
-
 ```toml
 [dependencies]
-cycles-ui = { git = "https://github.com/kvatrix/cycles-ui.git", tag = "v0.1.0" }
+cycles-ui = { git = "https://github.com/kvatrix/cycles-ui.git", tag = "v0.2.0" }
 # Либо для локальной копии рядом с приложением:
 # cycles-ui = { path = "../cycles-ui" }
 ```
@@ -44,14 +42,33 @@ fn main() {
 }
 ```
 
+## Переход с 0.1 на 0.2
+
+`Surface::new`, `resize`, `draw` и `pixels()` сохранили свои сигнатуры. В `Shown` буфер `pixels` теперь имеет тип `Arc<Vec<u8>>`. Ссылку на готовый кадр можно сохранить после выхода из `Live::try_frame`. Для чтения байтов используйте `frame.pixels.as_slice()`. Если формируете `Shown` вручную, передавайте `pixels: rgba.into()` и `..Default::default()`.
+
+```rust
+use cycles_ui::{Shown, Surface};
+use std::sync::Arc;
+
+let mut ui = Surface::embedded("<div>Hi</div>", 960, 540, 1.5);
+let mut frame = Shown::default();
+ui.present(&mut frame);
+let snapshot = Arc::clone(&frame.pixels);
+assert_eq!(snapshot.len(), 960 * 540 * 4);
+```
+
+`Shown::ink` ограничивает отрисовку видимой частью кадра. `None` означает всю поверхность. `dirty` содержит изменённые прямоугольники с последнего чтения, включая старое положение перемещённых элементов. При самостоятельном копировании очищайте `dirty` после успешной передачи. `Renderer::upload` делает это сам.
+
 ## Интерфейс приложения
 
-- `Surface::new(html, width, height)` создаёт документ. Используйте доверенную разметку, встроенные стили и `data:` для картинок. Движок не выполняет JavaScript и не загружает страницы по HTTP. Поддержка CSS зависит от Blitz и Taffy.
-- `dom()` открывает [операции с DOM](src/dom.rs): `q`, `qa`, `set_text`, `set_html`, `set_style`, `toggle_class`, `input_value`, `set_select_index`, `set_range_value`. После замены разметки заново находите элементы по селектору. Пользовательский текст передавайте в `set_text`.
-- Передавайте `pointer_move`, `pointer_down`, `pointer_up` в координатах поверхности. Кнопки и элементы с `data-action` возвращают `NodeId` при активации. Читайте `ui.dom().attr(id,"data-action")`. `wheel(x,y,notches)` прокручивает контейнеры `overflow:auto/scroll`, положительное значение — вверх.
+- `Surface::new(html, width, height)` создаёт документ с масштабом 1. Используйте доверенную разметку, встроенные стили и `data:` для картинок. Движок не выполняет JavaScript и не загружает страницы по HTTP. Поддержка CSS зависит от Blitz и Taffy.
+- Для HiDPI используйте `Surface::embedded(html, width, height, scale)` или `Live::new_scaled`. Размеры буфера задаются в физических пикселях. Масштаб равен DPI окна, делённому на 96. `resize` сохраняет масштаб, `resize_scaled` меняет его вместе с размером.
+- `dom()` открывает [операции с DOM](src/dom.rs): `q`, `q_in`, `qa`, `set_text`, `set_html`, `set_style`, `toggle_class`, `input_value`, `set_select_index`, `set_range_value`. После замены разметки заново находите элементы по селектору. Пользовательский текст передавайте в `set_text`. Для `<canvas>` есть `set_picture` и `clear_picture`.
+- Передавайте `pointer_move`, `pointer_down`, `pointer_up` и `wheel` в CSS-пикселях. Физические координаты указателя делите на `ui.scale()`. `center_of` уже возвращает CSS-пиксели. Кнопки и элементы с `data-action` возвращают `NodeId` при активации. Читайте `ui.dom().attr(id,"data-action")`. `wheel(x,y,notches)` прокручивает контейнеры `overflow:auto/scroll`, положительное значение — вверх.
 - `key(&KeyEvent, down)` принимает DOM-имена клавиш и модификаторы. `Tab` и `Shift+Tab` меняют фокус, стрелки управляют `range` и `select`. Всплывающий список и сложные составные виджеты реализует приложение. Для вставки из Windows вызовите `ui.clipboard.use_system()`; по умолчанию буфер локальный. При потере фокуса вызывайте `blur()`.
 - `advance(start.elapsed())` принимает время от создания документа. Вызывайте после событий, изменений DOM и `resize`, а также пока `is_animating()` истинно. `draw()` обновляет кеш. `pixels()` даёт premultiplied RGBA; `paint()` — отдельный буфер с прямой альфой и описания областей размытия фона.
-- Для D3D11 храните `Shown::default()` между кадрами, вызывайте `ui.present(&mut shown)`, `renderer.upload(&mut shown)?`, `renderer.draw(&target, &shown.backdrops, (0,0))?`. `Renderer::new(&device,&context)` принимает объекты `windows` 0.62. Используйте контекст без динамических экземпляров классов шейдера. Сначала рисуйте фон приложения.
+- Для D3D11 храните `Shown::default()` между кадрами, вызывайте `ui.present(&mut shown)`, `renderer.upload(&mut shown)?`, `renderer.draw(&target, &shown.backdrops, (0,0))?`. `present` сам вызывает `draw`. `Renderer::new(&device,&context)` принимает объекты `windows` 0.62. При смене устройства используйте `Renderer::for_context`. Используйте контекст без динамических экземпляров классов шейдера. Сначала рисуйте фон приложения.
+- `Renderer::draw_world` рисует список треугольников в координатах экрана. Вершина `WorldVertex` задаёт позицию в физических пикселях от левого верхнего угла и цвет `u32::from_le_bytes([r,g,b,a])` с прямой альфой.
 - [Live](src/live.rs) обслуживает документ в отдельном потоке. `update` принимает замыкание и возвращает `false`, если очередь заполнена. `try_frame` даёт короткий доступ к последнему кадру. Освобождайте `Live` и `Surface` до завершения основного потока.
 - [Звук](src/sound.rs): `Player::play` принимает `Order` с путём к вашему файлу, уровнем в процентах и флагом `audition`. Декодирование — WAV или Media Foundation. Звуки в поставку не входят.
 
@@ -60,6 +77,8 @@ fn main() {
 ```powershell
 cargo test --locked --all-targets
 cargo run --locked --example window -- --smoke
+# Отдельно: аппаратный адаптер D3D11 и замеры производительности.
+cargo test --locked --release --lib -- --ignored --test-threads=1 --nocapture
 cargo doc --no-deps --open
 ```
 

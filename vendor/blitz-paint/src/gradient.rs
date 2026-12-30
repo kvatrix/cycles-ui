@@ -52,6 +52,12 @@ pub(crate) fn to_peniko_gradient(
     scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
+    // cycles-ui patch: a circle's radius and a position in px are CSS lengths, the
+    // box is in device pixels. Both kinds below are worked out in CSS pixels.
+    let css_rect = Rect::new(origin_rect.x0 / scale, origin_rect.y0 / scale, origin_rect.x1 / scale, origin_rect.y1 / scale);
+    let to_device = |(gradient, transform): (peniko::Gradient, Option<Affine>)| {
+        (gradient, transform.map(|t| t.then_scale(scale)))
+    };
     match gradient {
         // https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient
         GenericGradient::Linear {
@@ -74,14 +80,14 @@ pub(crate) fn to_peniko_gradient(
             flags,
             // compat_mode,
             ..
-        } => radial_gradient((shape, position, items, *flags), origin_rect, current_color),
+        } => to_device(radial_gradient((shape, position, items, *flags), css_rect, current_color)),
         GenericGradient::Conic {
             angle,
             position,
             items,
             flags,
             ..
-        } => conic_gradient((angle, position, items, *flags), origin_rect, current_color),
+        } => to_device(conic_gradient((angle, position, items, *flags), css_rect, current_color)),
     }
 }
 

@@ -81,6 +81,12 @@ pub fn apply(doc: &mut BaseDocument, root: NodeId) {
                 .unwrap_or(true)
         })
         .map(|id| {
+            if let Some(node) = doc.get_node(id)
+                && node.attr(LocalName::from("data-multi")).is_some()
+                && let Some(summary) = node.attr(LocalName::from("aria-description"))
+            {
+                return (id, summary.to_owned());
+            }
             let options = doc.query_selector_all_in(id, "option").unwrap_or_default();
             let chosen = options
                 .iter()
